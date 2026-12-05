@@ -140,6 +140,31 @@ CRUTSGeojson <- function(...) cru_ts_geojson(...)
 #' @export
 ListCRUTSVariables <- function(...) list_cru_ts_variables(...)
 
+# CMIP6 functions
+#' @rdname cmip6_bbox
+#' @export
+CMIP6Bbox <- function(...) cmip6_bbox(...)
+
+#' @rdname cmip6_geojson
+#' @export
+CMIP6Geojson <- function(...) cmip6_geojson(...)
+
+#' @rdname cmip6_point
+#' @export
+CMIP6Point <- function(...) cmip6_point(...)
+
+#' @rdname list_cmip6_variables
+#' @export
+ListCMIP6Variables <- function(...) list_cmip6_variables(...)
+
+#' @rdname list_cmip6_models
+#' @export
+ListCMIP6Models <- function(...) list_cmip6_models(...)
+
+#' @rdname list_cmip6_experiments
+#' @export
+ListCMIP6Experiments <- function(...) list_cmip6_experiments(...)
+
 # System utilities
 
 #' @rdname check_system_readiness

@@ -101,6 +101,15 @@ from .hadex3 import hadex3_bbox, hadex3_geojson, list_hadex3_indices
 
 from .cru_ts import cru_ts_bbox, cru_ts_geojson, list_cru_ts_variables
 
+from .cmip6 import (
+    cmip6_bbox,
+    cmip6_geojson,
+    cmip6_point,
+    list_cmip6_experiments,
+    list_cmip6_models,
+    list_cmip6_variables,
+)
+
 from .country import get_era5_country_temperature
 
 from .analysis import (
@@ -214,6 +223,12 @@ __all__ = [
     "list_cru_ts_variables",
     "cru_ts_bbox",
     "cru_ts_geojson",
+    "list_cmip6_variables",
+    "list_cmip6_models",
+    "list_cmip6_experiments",
+    "cmip6_bbox",
+    "cmip6_geojson",
+    "cmip6_point",
     "get_era5_country_temperature",
     "dewpoint_from_relative_humidity",
     "load_india_boundaries",

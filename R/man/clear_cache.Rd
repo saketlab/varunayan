@@ -12,7 +12,7 @@ clear_cache(source = NULL, older_than = NULL, confirm = TRUE)
 \arguments{
 \item{...}{Arguments for the main function (for use by aliases).}
 
-\item{source}{Clear only "era5", "imd", "cru_ts", "hadex3", or NULL for all}
+\item{source}{Clear only "era5", "imd", "cru_ts", "hadex3", "cmip6", or NULL for all}
 
 \item{older_than}{Remove files that are older than this number of days (NULL = all)}
 

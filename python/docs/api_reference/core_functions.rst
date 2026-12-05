@@ -9,6 +9,18 @@ Main processing functions for downloading and processing ERA5 data.
 
 .. autofunction:: varunayan.era5ify_point
 
+.. autofunction:: varunayan.list_cmip6_variables
+
+.. autofunction:: varunayan.list_cmip6_models
+
+.. autofunction:: varunayan.list_cmip6_experiments
+
+.. autofunction:: varunayan.cmip6_bbox
+
+.. autofunction:: varunayan.cmip6_geojson
+
+.. autofunction:: varunayan.cmip6_point
+
 .. autofunction:: varunayan.get_weatherunion_stations
 
 .. autofunction:: varunayan.get_weatherunion_weather

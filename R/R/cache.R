@@ -19,7 +19,7 @@ get_cache_dir <- function(create = TRUE) {
 
 .CACHE_FILE_PATTERN <- "\\.(nc|grd|rds)$"
 
-.CACHE_SOURCES <- c("era5", "imd", "cru_ts", "hadex3")
+.CACHE_SOURCES <- c("era5", "imd", "cru_ts", "hadex3", "cmip6")
 
 .cache_source <- function(basenames) {
   pattern <- paste0("^(", paste(.CACHE_SOURCES, collapse = "|"), ")_.*")
@@ -113,7 +113,7 @@ save_to_cache <- function(file_path, cache_key) {
 
 #' List cached files
 #'
-#' @param source Filter by source: "era5", "imd", "cru_ts", "hadex3", or NULL for all
+#' @param source Filter by source: "era5", "imd", "cru_ts", "hadex3", "cmip6", or NULL for all
 #' @return A data.frame with columns `file`, `source`, `size_mb` and `modified`, one row per cached file; zero rows if the cache is empty.
 #' @export
 #' @examples
@@ -164,7 +164,7 @@ list_cache <- function(source = NULL) {
 
 #' Clear cache
 #'
-#' @param source Clear only "era5", "imd", "cru_ts", "hadex3", or NULL for all
+#' @param source Clear only "era5", "imd", "cru_ts", "hadex3", "cmip6", or NULL for all
 #' @param older_than Remove files that are older than this number of days (NULL = all)
 #' @param confirm Ask for confirmation (default: TRUE)
 #' @param ... Arguments for the main function (for use by aliases).
@@ -246,6 +246,7 @@ cache_stats <- function() {
     n_imd = counts[["imd"]],
     n_cru_ts = counts[["cru_ts"]],
     n_hadex3 = counts[["hadex3"]],
+    n_cmip6 = counts[["cmip6"]],
     total_size_mb = round(x = sum(file_info$size) / 1024^2, digits = 2),
     oldest_file = format(x = min(file_info$mtime), format = "%Y-%m-%d %H:%M:%S"),
     newest_file = format(x = max(file_info$mtime), format = "%Y-%m-%d %H:%M:%S")

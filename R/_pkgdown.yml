@@ -114,6 +114,18 @@ reference:
   - starts_with("ERA5ify")
   - setup_cds_credentials
 
+- title: "CMIP6 climate projections functions"
+  desc: "Download CMIP6 historical and SSP climate projections from Copernicus climate data store"
+  contents:
+  - starts_with("cmip6_")
+  - starts_with("CMIP6")
+  - list_cmip6_variables
+  - ListCMIP6Variables
+  - list_cmip6_models
+  - ListCMIP6Models
+  - list_cmip6_experiments
+  - ListCMIP6Experiments
+
 - title: "Weather Union functions"
   desc: "Current observations from Zomato Weather Union stations"
   contents:
