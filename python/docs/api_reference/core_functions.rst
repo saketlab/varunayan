@@ -21,6 +21,20 @@ Main processing functions for downloading and processing ERA5 data.
 
 .. autofunction:: varunayan.cmip6_point
 
+.. autofunction:: varunayan.list_nexgddp_variables
+
+.. autofunction:: varunayan.list_nexgddp_models
+
+.. autofunction:: varunayan.list_nexgddp_scenarios
+
+.. autofunction:: varunayan.nexgddp_bbox
+
+.. autofunction:: varunayan.nexgddp_geojson
+
+.. autofunction:: varunayan.nexgddp_point
+
+.. autofunction:: varunayan.nexgddp_heat_stress
+
 .. autofunction:: varunayan.get_weatherunion_stations
 
 .. autofunction:: varunayan.get_weatherunion_weather

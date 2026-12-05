@@ -165,6 +165,35 @@ ListCMIP6Models <- function(...) list_cmip6_models(...)
 #' @export
 ListCMIP6Experiments <- function(...) list_cmip6_experiments(...)
 
+# NASA NEX-GDDP-CMIP6 functions
+#' @rdname nexgddp_bbox
+#' @export
+NEXGDDPBbox <- function(...) nexgddp_bbox(...)
+
+#' @rdname nexgddp_geojson
+#' @export
+NEXGDDPGeojson <- function(...) nexgddp_geojson(...)
+
+#' @rdname nexgddp_point
+#' @export
+NEXGDDPPoint <- function(...) nexgddp_point(...)
+
+#' @rdname nexgddp_heat_stress
+#' @export
+NEXGDDPHeatStress <- function(...) nexgddp_heat_stress(...)
+
+#' @rdname list_nexgddp_variables
+#' @export
+ListNEXGDDPVariables <- function(...) list_nexgddp_variables(...)
+
+#' @rdname list_nexgddp_models
+#' @export
+ListNEXGDDPModels <- function(...) list_nexgddp_models(...)
+
+#' @rdname list_nexgddp_scenarios
+#' @export
+ListNEXGDDPScenarios <- function(...) list_nexgddp_scenarios(...)
+
 # System utilities
 
 #' @rdname check_system_readiness

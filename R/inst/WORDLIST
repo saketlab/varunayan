@@ -26,6 +26,8 @@ ETOPO
 Fawcett
 GCM
 GCMs
+GDDP
+GMFD
 GH
 Gao
 GeoHealth
@@ -57,6 +59,7 @@ Meteo
 Meteorol
 NDBI
 NDVI
+NEX
 NOAA
 NWS
 Nadu
@@ -86,6 +89,7 @@ Stull
 TXx
 Tetens
 Thorsson
+Thrasher
 Zomato
 Tmax
 Tmin
@@ -158,6 +162,7 @@ mausam
 metres
 nc
 ncdf
+nexgddp
 pre
 psychrometric
 qj
@@ -176,6 +181,7 @@ utci
 vap
 vapour
 varunayanR
+vsicurl
 wbgt
 www
 xmax

@@ -110,6 +110,16 @@ from .cmip6 import (
     list_cmip6_variables,
 )
 
+from .nexgddp import (
+    list_nexgddp_models,
+    list_nexgddp_scenarios,
+    list_nexgddp_variables,
+    nexgddp_bbox,
+    nexgddp_geojson,
+    nexgddp_heat_stress,
+    nexgddp_point,
+)
+
 from .country import get_era5_country_temperature
 
 from .analysis import (
@@ -229,6 +239,13 @@ __all__ = [
     "cmip6_bbox",
     "cmip6_geojson",
     "cmip6_point",
+    "list_nexgddp_variables",
+    "list_nexgddp_models",
+    "list_nexgddp_scenarios",
+    "nexgddp_bbox",
+    "nexgddp_geojson",
+    "nexgddp_point",
+    "nexgddp_heat_stress",
     "get_era5_country_temperature",
     "dewpoint_from_relative_humidity",
     "load_india_boundaries",

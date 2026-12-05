@@ -126,6 +126,18 @@ reference:
   - list_cmip6_experiments
   - ListCMIP6Experiments
 
+- title: "NASA NEX-GDDP-CMIP6 downscaled projections"
+  desc: "Download 0.25-degree bias-corrected daily CMIP6 projections from AWS Open Data (no API key required)"
+  contents:
+  - starts_with("nexgddp_")
+  - starts_with("NEXGDDP")
+  - list_nexgddp_variables
+  - ListNEXGDDPVariables
+  - list_nexgddp_models
+  - ListNEXGDDPModels
+  - list_nexgddp_scenarios
+  - ListNEXGDDPScenarios
+
 - title: "Weather Union functions"
   desc: "Current observations from Zomato Weather Union stations"
   contents:
