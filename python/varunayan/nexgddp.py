@@ -1,55 +1,42 @@
-"""NASA NEX-GDDP-CMIP6 downscaled daily climate projections (0.25-degree global).
+"""NASA NEX-GDDP-CMIP6 daily 0.25-degree projections from ``s3://nex-gddp-cmip6``.
 
-Downloads and processes NASA Earth Exchange Global Daily Downscaled Projections
-for CMIP6 (NEX-GDDP-CMIP6, Thrasher et al. 2022) at 0.25-degree (~25 km) spatial
-resolution across 35 GCMs, 5 scenarios (historical, ssp126, ssp245, ssp370,
-ssp585), and 9 daily surface variables.
-
-Data are fetched anonymously (no API key or credentials required) from the AWS
-Open Data Registry (``s3://nex-gddp-cmip6``), defaulting to the latest available
-file version (v2.0 where available, fixing v1.x humidity, precipitation, and
-temperature artifacts). When optional ``fsspec`` + ``h5netcdf`` are installed,
-or when NASA NCCS THREDDS NetCDF Subset Service (NCSS) is responsive, only the
-requested spatial and temporal subset is transferred; otherwise, the annual
-NetCDF file is fetched over parallel HTTP Range requests from AWS S3 and sliced
-locally.
-
-Important scientific notes
---------------------------
-- **Grid alignment:** NEX-GDDP-CMIP6 grid cell centers sit at half-step offsets
-  (``0.125, 0.375, 0.625, 0.875`` degrees), shifted by 0.125 degrees (~14 km)
-  relative to ERA5 and IMD 0.25-degree rainfall (``0.00, 0.25, 0.50, 0.75``).
-  Use polygon aggregation or nearest-neighbor matching rather than exact
-  coordinate joins when comparing against ERA5 or IMD.
-- **Bias-correction reference:** NEX-GDDP-CMIP6 is bias-corrected against GMFD
-  (Sheffield et al. 2006, 1960-2014), not ERA5 or IMD. When projecting changes
-  onto ERA5 or IMD baselines, compute changes relative to NEX-GDDP historical
-  rather than splicing raw ERA5 history directly onto NEX-GDDP SSP runs.
+Cell centres sit 0.125 degrees off the ERA5 and IMD grids: match by polygon or nearest cell.
+Values are bias-corrected against GMFD: compute changes against NEX-GDDP historical.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
+import calendar
 import logging
 import math
 import os
 import re
 import tempfile
+import threading
 import time
+import warnings
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-import geopandas as gpd
 import netCDF4
 import numpy as np
 import pandas as pd
 import requests
 
-from ._geo_utils import atomic_open, filter_by_geojson, haversine_km
-from .cache import get_cache_dir
+from ._geo_utils import (
+    NETCDF_LOCK,
+    clean_months,
+    filter_by_bbox,
+    filter_by_geojson,
+    nearest_cell,
+    read_region,
+    split_dates,
+    validate_bbox,
+    validate_point,
+)
+from .cache import load_cached_frame, save_cached_frame, source_cache_key
 from .heat_stress import (
     dewpoint_from_relative_humidity,
     heat_index,
@@ -62,6 +49,7 @@ from .heat_stress import (
     wbgt_simple,
     wet_bulb_temperature,
 )
+from .processing.grid_output import check_accumulation
 
 logger = logging.getLogger(__name__)
 
@@ -75,8 +63,8 @@ _VALID_FREQUENCIES: Tuple[str, ...] = ("daily", "monthly", "yearly")
 _VALID_VERSIONS: Tuple[str, ...] = ("latest", "v2.0", "v1.2", "v1.1", "v1.0")
 _VERSION_RANK: Dict[str, int] = {"v2.0": 4, "v1.2": 3, "v1.1": 2, "v1.0": 1}
 
-_TEMP_VARS = frozenset({"tas", "tasmax", "tasmin"})
-_FLUX_VARS = frozenset({"pr"})
+_PARALLEL_FILES = 4
+_RANGE_WORKERS = 8
 
 _SCENARIO_ALIASES: Dict[str, str] = {
     "historical": "historical",
@@ -94,7 +82,7 @@ _SCENARIO_ALIASES: Dict[str, str] = {
     "ssp5-8.5": "ssp585",
 }
 
-# Verified against live AWS S3 index (index_md5.txt .. index_v2.0_md5.txt)
+# from S3 index_md5.txt to index_v2.0_md5.txt
 _VARIABLES_SPEC: Tuple[Tuple[str, str, str, str, str], ...] = (
     (
         "tas",
@@ -251,14 +239,14 @@ _SCENARIO_BOUNDS: Dict[str, Tuple[int, int]] = {
     row[0]: (row[2], row[3]) for row in _SCENARIOS_SPEC
 }
 
-# In-memory cache of S3 directory listings: (model, scenario, variable) -> {year: {ver: key}}
+# S3 listings: (model, scenario, variable) -> {year: {ver: key}}
 _S3_LISTING_CACHE: Dict[Tuple[str, str, str], Dict[int, Dict[str, str]]] = {}
 
 _FNAME_YEAR_VER_RE = re.compile(r"_(\d{4})(?:_(v\d+\.\d+))?\.nc$")
 
 
 def list_nexgddp_variables() -> pd.DataFrame:
-    """Return the 9 daily surface variables in NASA NEX-GDDP-CMIP6."""
+    """Return the NASA NEX-GDDP-CMIP6 daily surface variables."""
     return pd.DataFrame(
         _VARIABLES_SPEC,
         columns=["variable", "description", "raw_unit", "unit", "era5_equivalent"],
@@ -266,7 +254,7 @@ def list_nexgddp_variables() -> pd.DataFrame:
 
 
 def list_nexgddp_scenarios() -> pd.DataFrame:
-    """Return the 5 scenarios (historical + 4 SSPs) in NASA NEX-GDDP-CMIP6."""
+    """Return the NASA NEX-GDDP-CMIP6 scenarios (historical and SSPs)."""
     return pd.DataFrame(
         _SCENARIOS_SPEC,
         columns=["scenario", "description", "start_year", "end_year", "cds_equivalent"],
@@ -274,7 +262,7 @@ def list_nexgddp_scenarios() -> pd.DataFrame:
 
 
 def list_nexgddp_models() -> pd.DataFrame:
-    """Return all 35 GCMs in NASA NEX-GDDP-CMIP6 with ensemble and availability."""
+    """Return the NASA NEX-GDDP-CMIP6 GCMs with ensemble and availability."""
     return pd.DataFrame(
         _MODELS_SPEC,
         columns=[
@@ -337,6 +325,7 @@ def _validate_inputs(
     months: Optional[Sequence[int]] = None,
     frequency: str = "daily",
     version: str = "latest",
+    accumulation: str = "total",
 ) -> Dict[str, Any]:
     vars_norm = list(
         dict.fromkeys(
@@ -364,15 +353,10 @@ def _validate_inputs(
         )
     if version not in _VALID_VERSIONS:
         raise ValueError(f"version must be one of {_VALID_VERSIONS}, got {version!r}")
+    check_accumulation(accumulation)
 
-    if months is None:
-        months_clean = list(range(1, 13))
-    else:
-        months_clean = sorted({int(m) for m in months})
-        if not months_clean or any(m < 1 or m > 12 for m in months_clean):
-            raise ValueError("months must contain integers in 1..12.")
+    months_clean = clean_months(months)
 
-    # Validate year ranges per scenario
     for s in scens_norm:
         lo, hi = _SCENARIO_BOUNDS[s]
         if sy < lo or ey > hi:
@@ -380,7 +364,6 @@ def _validate_inputs(
                 f"Years {sy}-{ey} outside valid range {lo}-{hi} for scenario '{s}'."
             )
 
-    # Validate per-model scenario and variable availability
     for m in models_norm:
         row = _MODEL_LOWER_MAP[m.lower()]
         avail_scens = set(row[4].split(","))
@@ -406,26 +389,8 @@ def _validate_inputs(
         "months": months_clean,
         "frequency": frequency,
         "version": version,
+        "accumulation": accumulation,
     }
-
-
-def _validate_bbox(
-    north: float, south: float, east: float, west: float
-) -> Tuple[float, float, float, float]:
-    n, s, e, w = float(north), float(south), float(east), float(west)
-    if not (
-        math.isfinite(n)
-        and math.isfinite(s)
-        and math.isfinite(e)
-        and math.isfinite(w)
-        and -90.0 <= s < n <= 90.0
-        and -180.0 <= w < e <= 180.0
-    ):
-        raise ValueError(
-            "Invalid bounding box: require -90 <= south < north <= 90 and "
-            "-180 <= west < east <= 180."
-        )
-    return n, s, e, w
 
 
 def _list_s3_keys(
@@ -483,7 +448,7 @@ def _resolve_s3_key(
     version: str = "latest",
     timeout: int = 30,
 ) -> Tuple[str, str]:
-    """Return ``(s3_key, resolved_version)`` for one annual NEX-GDDP file."""
+    """Return (s3_key, resolved_version) for one annual NEX-GDDP file."""
     year_map = _list_s3_keys(model, scenario, variable, timeout=timeout)
     if year not in year_map:
         raise FileNotFoundError(
@@ -521,50 +486,15 @@ def _decode_nc_dates(
     tvar = ds.variables["time"]
     n_t = len(tvar)
     units = getattr(tvar, "units", None)
-    calendar = getattr(tvar, "calendar", "standard")
     if units:
         try:
-            dates_raw: Any = netCDF4.num2date(
-                tvar[:], units=units, calendar=calendar, only_use_cftime_datetimes=True
-            )
-            dates_list = list(dates_raw)
-            years = np.array([int(d.year) for d in dates_list], dtype=int)
-            months = np.array([int(d.month) for d in dates_list], dtype=int)
-            days = np.array([int(d.day) for d in dates_list], dtype=int)
-            iso = [f"{y:04d}-{m:02d}-{d:02d}" for y, m, d in zip(years, months, days)]
-            return years, months, days, iso
+            return split_dates(tvar[:], units, getattr(tvar, "calendar", "standard"))
         except Exception:
             pass
 
-    # Deterministic calendar fallback for annual files
-    if n_t == 360:
-        idx = np.arange(360)
-        months = (idx // 30) + 1
-        days = (idx % 30) + 1
-        years = np.full(360, fallback_year, dtype=int)
-    else:
-        is_leap = n_t == 366
-        mlens = [31, 29 if is_leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-        m_list: List[int] = []
-        d_list: List[int] = []
-        for m_i, ml in enumerate(mlens, start=1):
-            m_list.extend([m_i] * ml)
-            d_list.extend(range(1, ml + 1))
-        months = np.array(m_list[:n_t], dtype=int)
-        days = np.array(d_list[:n_t], dtype=int)
-        years = np.full(n_t, fallback_year, dtype=int)
-    iso = [f"{y:04d}-{m:02d}-{d:02d}" for y, m, d in zip(years, months, days)]
-    return years, months, days, iso
-
-
-def _lon_ranges_0_360(west: float, east: float) -> List[Tuple[float, float]]:
-    """Map [-180, 180] longitude bounds into one or two [0, 360] intervals."""
-    if west >= 0.0:
-        return [(west, east)]
-    if east <= 0.0:
-        return [(west + 360.0, east + 360.0)]
-    # Crosses prime meridian (west < 0 < east)
-    return [(west + 360.0, 360.0), (0.0, east)]
+    # infer the calendar from the day count
+    cal = {360: "360_day", 366: "all_leap"}.get(n_t, "noleap")
+    return split_dates(np.arange(n_t), f"days since {fallback_year}-01-01", cal)
 
 
 def _convert_values(arr: np.ndarray, variable: str, convert_units: bool) -> np.ndarray:
@@ -577,6 +507,86 @@ def _convert_values(arr: np.ndarray, variable: str, convert_units: bool) -> np.n
         res_flux: np.ndarray = arr * 86400.0
         return res_flux
     return arr
+
+
+_COLUMNS = [
+    "date",
+    "year",
+    "month",
+    "day",
+    "latitude",
+    "longitude",
+    "model",
+    "scenario",
+    "variable",
+    "value",
+]
+
+_TEMP_VARS = frozenset(r[0] for r in _VARIABLES_SPEC if r[2:4] == ("K", "degC"))
+_FLUX_VARS = frozenset(
+    r[0] for r in _VARIABLES_SPEC if r[2:4] == ("kg m-2 s-1", "mm/day")
+)
+
+
+def _empty_frame() -> pd.DataFrame:
+    return pd.DataFrame(columns=_COLUMNS)
+
+
+def _tidy_frame(
+    data: np.ndarray,
+    lats: np.ndarray,
+    lons: np.ndarray,
+    dates: Tuple[np.ndarray, np.ndarray, np.ndarray],
+    iso: np.ndarray,
+    model: str,
+    scenario: str,
+    variable: str,
+    convert_units: bool,
+) -> pd.DataFrame:
+    """Long table of a (time, lat, lon) block, without missing cells."""
+    # sentinel fill values such as 1e20
+    data = np.where(np.abs(data) > 1e15, np.nan, data)
+    data = _convert_values(data, variable, convert_units)
+
+    n_t, n_lat, n_lon = data.shape
+    flat = data.ravel()
+    valid = ~np.isnan(flat)
+    if not np.any(valid):
+        return _empty_frame()
+
+    t_grid = np.repeat(np.arange(n_t), n_lat * n_lon)[valid]
+    lat_grid = np.tile(np.repeat(lats, n_lon), n_t)[valid]
+    lon_grid = np.tile(lons, n_t * n_lat)[valid]
+    years, months, days = dates
+    return pd.DataFrame(
+        {
+            "date": iso[t_grid],
+            "year": years[t_grid],
+            "month": months[t_grid],
+            "day": days[t_grid],
+            "latitude": np.round(lat_grid, 4),
+            "longitude": np.round(lon_grid, 4),
+            "model": model,
+            "scenario": scenario,
+            "variable": variable,
+            "value": flat[valid],
+        }
+    )
+
+
+def _select_cells(
+    lats: np.ndarray,
+    lons: np.ndarray,
+    north: float,
+    south: float,
+    east: float,
+    west: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Latitude and longitude indices inside the box, and longitudes in -180..180."""
+    lons = np.where(lons > 180.0, lons - 360.0, lons)
+    lat_idx = np.where((lats >= south) & (lats <= north))[0]
+    lon_idx = np.where((lons >= west) & (lons <= east))[0]
+    return lat_idx, lon_idx, lons
 
 
 def _extract_from_nc_dataset(
@@ -594,50 +604,19 @@ def _extract_from_nc_dataset(
 ) -> pd.DataFrame:
     """Slice a single annual NetCDF4 dataset over bbox + months into tidy DataFrame."""
     lats = np.asarray(ds.variables["lat"][:], dtype=float)
-    lons_raw = np.asarray(ds.variables["lon"][:], dtype=float)
-    lons_norm = np.where(lons_raw > 180.0, lons_raw - 360.0, lons_raw)
-
-    lat_idx = np.where((lats >= south) & (lats <= north))[0]
-    lon_idx = np.where((lons_norm >= west) & (lons_norm <= east))[0]
+    lons = np.asarray(ds.variables["lon"][:], dtype=float)
+    lat_idx, lon_idx, lons_norm = _select_cells(lats, lons, north, south, east, west)
     if len(lat_idx) == 0 or len(lon_idx) == 0:
-        return pd.DataFrame(
-            columns=[
-                "date",
-                "year",
-                "month",
-                "day",
-                "latitude",
-                "longitude",
-                "model",
-                "scenario",
-                "variable",
-                "value",
-            ]
-        )
+        return _empty_frame()
 
     years_arr, months_arr, days_arr, iso_list = _decode_nc_dates(ds, year)
-    month_set = set(months)
-    t_idx = np.where(np.isin(months_arr, list(month_set)))[0]
+    t_idx = np.where(np.isin(months_arr, list(months)))[0]
     if len(t_idx) == 0:
-        return pd.DataFrame(
-            columns=[
-                "date",
-                "year",
-                "month",
-                "day",
-                "latitude",
-                "longitude",
-                "model",
-                "scenario",
-                "variable",
-                "value",
-            ]
-        )
+        return _empty_frame()
 
     v = ds.variables[variable]
-    # Slice contiguous latitude range and split longitude ranges if prime-meridian crossing
     lat_sl = slice(int(lat_idx[0]), int(lat_idx[-1]) + 1)
-    # Split lon_idx into contiguous runs so NetCDF hyperslab reads stay fast
+    # contiguous lon runs keep hyperslab reads fast
     splits = np.where(np.diff(lon_idx) > 1)[0] + 1
     lon_runs = np.split(lon_idx, splits)
 
@@ -660,51 +639,10 @@ def _extract_from_nc_dataset(
         np.concatenate(sel_lons_parts) if len(sel_lons_parts) > 1 else sel_lons_parts[0]
     )
 
-    # Filter out extreme sentinel fill values (e.g., 1e20)
-    data = np.where(np.abs(data) > 1e15, np.nan, data)
-    data = _convert_values(data, variable, convert_units)
-
-    n_t, n_lat, n_lon = data.shape
-    flat = data.ravel()
-    valid = ~np.isnan(flat)
-    if not np.any(valid):
-        return pd.DataFrame(
-            columns=[
-                "date",
-                "year",
-                "month",
-                "day",
-                "latitude",
-                "longitude",
-                "model",
-                "scenario",
-                "variable",
-                "value",
-            ]
-        )
-
-    t_grid = np.repeat(np.arange(n_t), n_lat * n_lon)[valid]
-    lat_grid = np.tile(np.repeat(sel_lats, n_lon), n_t)[valid]
-    lon_grid = np.tile(sel_lons, n_t * n_lat)[valid]
-
-    sel_years = years_arr[t_idx]
-    sel_months = months_arr[t_idx]
-    sel_days = days_arr[t_idx]
-    sel_iso = np.array([iso_list[i] for i in t_idx])
-
-    return pd.DataFrame(
-        {
-            "date": sel_iso[t_grid],
-            "year": sel_years[t_grid],
-            "month": sel_months[t_grid],
-            "day": sel_days[t_grid],
-            "latitude": np.round(lat_grid, 4),
-            "longitude": np.round(lon_grid, 4),
-            "model": model,
-            "scenario": scenario,
-            "variable": variable,
-            "value": flat[valid],
-        }
+    dates = (years_arr[t_idx], months_arr[t_idx], days_arr[t_idx])
+    iso = np.array([iso_list[i] for i in t_idx])
+    return _tidy_frame(
+        data, sel_lats, sel_lons, dates, iso, model, scenario, variable, convert_units
     )
 
 
@@ -713,7 +651,6 @@ def _try_fsspec_h5netcdf(
     variable: str,
     model: str,
     scenario: str,
-    year: int,
     months: Sequence[int],
     north: float,
     south: float,
@@ -721,7 +658,7 @@ def _try_fsspec_h5netcdf(
     west: float,
     convert_units: bool,
 ) -> Optional[pd.DataFrame]:
-    """Optional fast path: HTTP byte-range chunked slicing via fsspec + h5netcdf."""
+    """Read the subset by HTTP byte ranges, if fsspec and h5netcdf are installed."""
     try:
         import fsspec  # type: ignore[import-not-found]
         import xarray as xr
@@ -731,85 +668,35 @@ def _try_fsspec_h5netcdf(
         with fsspec.open(s3_url, mode="rb") as fobj:
             with xr.open_dataset(fobj, engine="h5netcdf", decode_times=False) as ds:
                 lats = np.asarray(ds["lat"].values, dtype=float)
-                lons_raw = np.asarray(ds["lon"].values, dtype=float)
-                lons_norm = np.where(lons_raw > 180.0, lons_raw - 360.0, lons_raw)
-                lat_idx = np.where((lats >= south) & (lats <= north))[0]
-                lon_idx = np.where((lons_norm >= west) & (lons_norm <= east))[0]
-                if len(lat_idx) == 0 or len(lon_idx) == 0:
-                    return pd.DataFrame(
-                        columns=[
-                            "date",
-                            "year",
-                            "month",
-                            "day",
-                            "latitude",
-                            "longitude",
-                            "model",
-                            "scenario",
-                            "variable",
-                            "value",
-                        ]
-                    )
-                t_vals = ds["time"].values
-                t_units = ds["time"].attrs.get("units", "")
-                t_cal = ds["time"].attrs.get("calendar", "standard")
-                cft_raw: Any = netCDF4.num2date(
-                    t_vals,
-                    units=t_units,
-                    calendar=t_cal,
-                    only_use_cftime_datetimes=True,
+                lons = np.asarray(ds["lon"].values, dtype=float)
+                lat_idx, lon_idx, lons_norm = _select_cells(
+                    lats, lons, north, south, east, west
                 )
-                cft_list = list(cft_raw)
-                years_arr = np.array([int(d.year) for d in cft_list], dtype=int)
-                months_arr = np.array([int(d.month) for d in cft_list], dtype=int)
-                days_arr = np.array([int(d.day) for d in cft_list], dtype=int)
-                iso_arr = np.array(
-                    [
-                        f"{y:04d}-{m:02d}-{d:02d}"
-                        for y, m, d in zip(years_arr, months_arr, days_arr)
-                    ]
+                if len(lat_idx) == 0 or len(lon_idx) == 0:
+                    return _empty_frame()
+                time_attrs = ds["time"].attrs
+                years, months_arr, days, iso = split_dates(
+                    ds["time"].values,
+                    time_attrs.get("units", ""),
+                    time_attrs.get("calendar", "standard"),
                 )
                 t_idx = np.where(np.isin(months_arr, list(months)))[0]
                 if len(t_idx) == 0:
-                    return pd.DataFrame(
-                        columns=[
-                            "date",
-                            "year",
-                            "month",
-                            "day",
-                            "latitude",
-                            "longitude",
-                            "model",
-                            "scenario",
-                            "variable",
-                            "value",
-                        ]
-                    )
+                    return _empty_frame()
                 sub: np.ndarray = np.asarray(
                     ds[variable].isel(time=t_idx, lat=lat_idx, lon=lon_idx).values,
                     dtype=np.float64,
                 )
-                sub = np.where(np.abs(sub) > 1e15, np.nan, sub)
-                sub = _convert_values(sub, variable, convert_units)
-                n_t, n_lat, n_lon = sub.shape
-                flat = sub.ravel()
-                valid = ~np.isnan(flat)
-                t_grid = np.repeat(np.arange(n_t), n_lat * n_lon)[valid]
-                lat_grid = np.tile(np.repeat(lats[lat_idx], n_lon), n_t)[valid]
-                lon_grid = np.tile(lons_norm[lon_idx], n_t * n_lat)[valid]
-                return pd.DataFrame(
-                    {
-                        "date": iso_arr[t_idx][t_grid],
-                        "year": years_arr[t_idx][t_grid],
-                        "month": months_arr[t_idx][t_grid],
-                        "day": days_arr[t_idx][t_grid],
-                        "latitude": np.round(lat_grid, 4),
-                        "longitude": np.round(lon_grid, 4),
-                        "model": model,
-                        "scenario": scenario,
-                        "variable": variable,
-                        "value": flat[valid],
-                    }
+                return _tidy_frame(
+                    sub,
+                    lats[lat_idx],
+                    lons_norm[lon_idx],
+                    (years[t_idx], months_arr[t_idx], days[t_idx]),
+                    np.array(iso)[t_idx],
+                    model,
+                    scenario,
+                    variable,
+                    convert_units,
                 )
     except Exception as exc:
         logger.debug("fsspec/h5netcdf partial read fell back: %s", exc)
@@ -829,11 +716,14 @@ def _try_nccs_ncss_subset(
     west: float,
     convert_units: bool,
     timeout: int = 20,
+    ncss_down: Optional[threading.Event] = None,
 ) -> Optional[pd.DataFrame]:
-    """Fast path: server-side NetCDF4 spatial+temporal subsetting via NASA NCCS NCSS."""
+    """Download the subset from the NASA NCCS subset server (NCSS)."""
+    if ncss_down is not None and ncss_down.is_set():
+        return None
     ncss_url = _nccs_ncss_url_from_key(s3_key)
     m_min, m_max = min(months), max(months)
-    # Use a conservative month-end day (31 handled gracefully or full year if month 12)
+    # there are no cells south of 60S
     params: Dict[str, Any] = {
         "var": variable,
         "north": min(90.0, north + 0.25),
@@ -844,9 +734,7 @@ def _try_nccs_ncss_subset(
     }
     if m_min > 1 or m_max < 12:
         params["time_start"] = f"{year:04d}-{m_min:02d}-01T00:00:00Z"
-        end_day = 28 if m_max == 2 else (30 if m_max in (4, 6, 9, 11) else 31)
-        if m_max == 2 and (year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)):
-            end_day = 29
+        end_day = calendar.monthrange(year, m_max)[1]
         params["time_end"] = f"{year:04d}-{m_max:02d}-{end_day:02d}T23:59:59Z"
 
     try:
@@ -866,7 +754,7 @@ def _try_nccs_ncss_subset(
             tf.write(resp.content)
             tmp_path = tf.name
         try:
-            with netCDF4.Dataset(tmp_path) as ds:
+            with NETCDF_LOCK, netCDF4.Dataset(tmp_path) as ds:
                 return _extract_from_nc_dataset(
                     ds,
                     variable,
@@ -886,6 +774,11 @@ def _try_nccs_ncss_subset(
             except OSError:
                 pass
     except Exception as exc:
+        # an unreachable server would cost the timeout on every file
+        if ncss_down is not None and isinstance(
+            exc, (requests.ConnectionError, requests.Timeout)
+        ):
+            ncss_down.set()
         logger.debug("NASA NCCS NCSS failed (%s); falling back to AWS S3.", exc)
         return None
 
@@ -894,10 +787,9 @@ def _download_file_parallel_ranges(
     url: str,
     dest_path: Path,
     timeout: int = 300,
-    n_workers: int = 8,
     retry_attempts: int = 3,
 ) -> None:
-    """Download a file from S3 using parallel HTTP Range requests (pure requests)."""
+    """Download a file with parallel HTTP range requests."""
     head = requests.head(url, headers={"User-Agent": _UA}, timeout=min(timeout, 30))
     head.raise_for_status()
     total_size = int(head.headers.get("Content-Length", "0"))
@@ -905,8 +797,7 @@ def _download_file_parallel_ranges(
 
     tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
 
-    if not accepts_ranges or total_size < 4 * 1024 * 1024 or n_workers <= 1:
-        # Simple streaming download for small files or servers without Range support
+    if not accepts_ranges or total_size < 4 * 1024 * 1024:
         with requests.get(
             url, headers={"User-Agent": _UA}, stream=True, timeout=timeout
         ) as resp:
@@ -918,14 +809,13 @@ def _download_file_parallel_ranges(
         os.replace(tmp_path, dest_path)
         return
 
-    chunk_size = math.ceil(total_size / n_workers)
+    chunk_size = math.ceil(total_size / _RANGE_WORKERS)
     ranges = [
         (i * chunk_size, min((i + 1) * chunk_size - 1, total_size - 1))
-        for i in range(n_workers)
+        for i in range(_RANGE_WORKERS)
         if i * chunk_size < total_size
     ]
 
-    # Pre-allocate destination temp file
     with open(tmp_path, "wb") as f:
         f.truncate(total_size)
 
@@ -941,18 +831,20 @@ def _download_file_parallel_ranges(
                     timeout=timeout,
                 )
                 r.raise_for_status()
-                buf = bytearray()
-                for part in r.iter_content(chunk_size=512 * 1024):
-                    if part:
-                        buf.extend(part)
                 expected = end - start + 1
-                if len(buf) != expected:
-                    raise IOError(
-                        f"Short range read: got {len(buf)}, expected {expected}"
-                    )
+                written = 0
                 with open(tmp_path, "r+b") as fh:
                     fh.seek(start)
-                    fh.write(buf)
+                    for part in r.iter_content(chunk_size=512 * 1024):
+                        written += len(part)
+                        # a longer reply would overwrite the next range
+                        if written > expected:
+                            break
+                        fh.write(part)
+                if written != expected:
+                    raise IOError(
+                        f"Wrong range length: got {written}, expected {expected}"
+                    )
                 return
             except Exception as exc:
                 last_exc = exc
@@ -974,16 +866,6 @@ def _download_file_parallel_ranges(
         raise
 
 
-def _nexgddp_cache_path(params: Dict[str, Any]) -> Path:
-    cache_dir = get_cache_dir() / "nexgddp"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.md5(
-        json.dumps(params, sort_keys=True, default=str).encode(),
-        usedforsecurity=False,
-    ).hexdigest()
-    return cache_dir / f"nexgddp_{digest}.csv.gz"
-
-
 def _fetch_single_year(
     model: str,
     scenario: str,
@@ -999,7 +881,7 @@ def _fetch_single_year(
     use_cache: bool,
     timeout: int,
     retry_attempts: int,
-    n_workers: int = 8,
+    ncss_down: Optional[threading.Event] = None,
 ) -> pd.DataFrame:
     """Fetch and slice a single annual NEX-GDDP-CMIP6 file."""
     cache_params = {
@@ -1013,8 +895,9 @@ def _fetch_single_year(
         "version": version,
         "convert_units": convert_units,
     }
-    cache_file = _nexgddp_cache_path(cache_params)
-    if use_cache and cache_file.is_file():
+    cache_key = source_cache_key(cache_params)
+    cached = load_cached_frame(cache_key) if use_cache else None
+    if cached is not None:
         logger.info(
             "Loading NEX-GDDP-CMIP6 %s (%s/%s/%d) from cache.",
             variable,
@@ -1022,7 +905,7 @@ def _fetch_single_year(
             scenario,
             year,
         )
-        return pd.read_csv(cache_file, dtype={"date": str})
+        return cached
 
     s3_key, resolved_ver = _resolve_s3_key(
         model, scenario, variable, year, version=version, timeout=min(timeout, 30)
@@ -1037,13 +920,11 @@ def _fetch_single_year(
         resolved_ver,
     )
 
-    # 1. Fast path: fsspec + h5netcdf byte-range read directly on S3 (if installed)
     df = _try_fsspec_h5netcdf(
         s3_url,
         variable,
         model,
         scenario,
-        year,
         months,
         north,
         south,
@@ -1052,8 +933,7 @@ def _fetch_single_year(
         convert_units,
     )
 
-    # 2. Fast path: NASA NCCS THREDDS NCSS server-side spatial+temporal subsetting
-    if df is None:
+    if _incomplete(df, months):
         df = _try_nccs_ncss_subset(
             s3_key,
             variable,
@@ -1067,20 +947,19 @@ def _fetch_single_year(
             west,
             convert_units,
             timeout=timeout,
+            ncss_down=ncss_down,
         )
 
-    # 3. Guaranteed rock-solid path: AWS S3 parallel HTTP-range download + local netCDF4 slice
-    if df is None:
+    if _incomplete(df, months):
         with tempfile.TemporaryDirectory(prefix="varunayan_nexgddp_") as tmp_dir:
             local_nc = Path(tmp_dir) / os.path.basename(s3_key)
             _download_file_parallel_ranges(
                 s3_url,
                 local_nc,
                 timeout=timeout,
-                n_workers=n_workers,
                 retry_attempts=retry_attempts,
             )
-            with netCDF4.Dataset(str(local_nc)) as ds:
+            with NETCDF_LOCK, netCDF4.Dataset(str(local_nc)) as ds:
                 df = _extract_from_nc_dataset(
                     ds,
                     variable,
@@ -1095,32 +974,49 @@ def _fetch_single_year(
                     convert_units,
                 )
 
-    if use_cache:
-        with atomic_open(cache_file, "wb") as fh:
-            df.to_csv(fh, index=False, compression="gzip")
+    if df is None:
+        df = _empty_frame()
+    if _incomplete(df, months):
+        warnings.warn(
+            f"NEX-GDDP-CMIP6 {variable} ({model}/{scenario}/{year}) has "
+            f"{df['date'].nunique()} days; it is not cached."
+        )
+    elif use_cache:
+        save_cached_frame(cache_key, df)
 
     return df
 
 
-def _aggregate_frequency(df: pd.DataFrame, frequency: str) -> pd.DataFrame:
+def _incomplete(df: Optional[pd.DataFrame], months: Sequence[int]) -> bool:
+    """None, or fewer than 28 dates a month: a failed or truncated read."""
+    return df is None or df["date"].nunique() < 28 * len(set(months))
+
+
+def _group_cols(frequency: str) -> List[str]:
+    period = ["year", "month"] if frequency == "monthly" else ["year"]
+    return period + ["latitude", "longitude", "model", "scenario", "variable"]
+
+
+def _aggregate_frequency(
+    df: pd.DataFrame,
+    frequency: str,
+    accumulation: str = "total",
+    convert_units: bool = True,
+) -> pd.DataFrame:
+    """Monthly or yearly means; precipitation (mm/day once converted) is summed
+    to a period total when accumulation='total'. Unconverted precipitation
+    is a rate (kg m-2 s-1), so it is always averaged."""
     if df.empty or frequency == "daily":
         return df
-    if frequency == "monthly":
-        group_cols = [
-            "year",
-            "month",
-            "latitude",
-            "longitude",
-            "model",
-            "scenario",
-            "variable",
-        ]
-    elif frequency == "yearly":
-        group_cols = ["year", "latitude", "longitude", "model", "scenario", "variable"]
-    else:
-        raise ValueError(f"Unsupported frequency: {frequency!r}")
-    agg = df.groupby(group_cols, as_index=False, sort=True)["value"].mean()
-    return pd.DataFrame(agg)
+    group_cols = _group_cols(frequency)
+    grouped = df.groupby(group_cols, as_index=False, sort=True)["value"]
+    agg = pd.DataFrame(grouped.mean())
+    if accumulation == "total" and convert_units:
+        acc = agg["variable"].isin(_FLUX_VARS).to_numpy()
+        if acc.any():
+            totals = grouped.sum(min_count=1)
+            agg.loc[acc, "value"] = totals.loc[acc, "value"].to_numpy()
+    return agg
 
 
 def _fetch_nexgddp(
@@ -1134,45 +1030,47 @@ def _fetch_nexgddp(
     timeout: int,
     retry_attempts: int,
 ) -> pd.DataFrame:
-    frames: List[pd.DataFrame] = []
-    for mdl in parsed["models"]:
-        for scen in parsed["scenarios"]:
-            for var in parsed["variables"]:
-                for yr in parsed["years"]:
-                    df = _fetch_single_year(
-                        model=mdl,
-                        scenario=scen,
-                        variable=var,
-                        year=yr,
-                        months=parsed["months"],
-                        north=north,
-                        south=south,
-                        east=east,
-                        west=west,
-                        version=parsed["version"],
-                        convert_units=convert_units,
-                        use_cache=use_cache,
-                        timeout=timeout,
-                        retry_attempts=retry_attempts,
-                    )
-                    frames.append(df)
-    if not frames:
-        return pd.DataFrame(
-            columns=[
-                "date",
-                "year",
-                "month",
-                "day",
-                "latitude",
-                "longitude",
-                "model",
-                "scenario",
-                "variable",
-                "value",
-            ]
+    combos = [
+        (mdl, scen, var, yr)
+        for mdl in parsed["models"]
+        for scen in parsed["scenarios"]
+        for var in parsed["variables"]
+        for yr in parsed["years"]
+    ]
+
+    def fetch(combo: Tuple[str, str, str, int]) -> pd.DataFrame:
+        mdl, scen, var, yr = combo
+        df = _fetch_single_year(
+            model=mdl,
+            scenario=scen,
+            variable=var,
+            year=yr,
+            months=parsed["months"],
+            north=north,
+            south=south,
+            east=east,
+            west=west,
+            version=parsed["version"],
+            convert_units=convert_units,
+            use_cache=use_cache,
+            timeout=timeout,
+            retry_attempts=retry_attempts,
+            ncss_down=ncss_down,
         )
+        # a file holds one year, so no period spans two files
+        return _aggregate_frequency(
+            df, parsed["frequency"], parsed["accumulation"], convert_units
+        )
+
+    ncss_down = threading.Event()
+    with ThreadPoolExecutor(max_workers=_PARALLEL_FILES) as pool:
+        frames = [df for df in pool.map(fetch, combos) if not df.empty]
+    if not frames:
+        return _empty_frame()
     out = pd.concat(frames, ignore_index=True)
-    return _aggregate_frequency(out, parsed["frequency"])
+    if parsed["frequency"] == "daily":
+        return out
+    return out.sort_values(_group_cols(parsed["frequency"]), ignore_index=True)
 
 
 def nexgddp_bbox(
@@ -1187,29 +1085,37 @@ def nexgddp_bbox(
     west: float,
     months: Optional[Sequence[int]] = None,
     frequency: str = "daily",
+    accumulation: str = "total",
     version: str = "latest",
     convert_units: bool = True,
     use_cache: bool = True,
     timeout: int = 300,
     retry_attempts: int = 3,
 ) -> pd.DataFrame:
-    """Download NASA NEX-GDDP-CMIP6 0.25-degree projections for a bounding box."""
+    """Download NASA NEX-GDDP-CMIP6 0.25-degree projections for a bounding box.
+
+    With ``frequency`` 'monthly' or 'yearly', precipitation (``pr``) is the
+    total over each period (``accumulation='total'``, mm) or the mean daily
+    amount (``accumulation='daily_mean'``, mm/day); other variables are means.
+    """
     parsed = _validate_inputs(
-        variables, scenario, model, start_year, end_year, months, frequency, version
+        variables,
+        scenario,
+        model,
+        start_year,
+        end_year,
+        months,
+        frequency,
+        version,
+        accumulation,
     )
-    n, s, e, w = _validate_bbox(north, south, east, west)
+    n, s, e, w = validate_bbox(north, south, east, west)
     df = _fetch_nexgddp(
         parsed, n, s, e, w, convert_units, use_cache, timeout, retry_attempts
     )
     if df.empty:
         return df
-    df = df[
-        (df["latitude"] >= s)
-        & (df["latitude"] <= n)
-        & (df["longitude"] >= w)
-        & (df["longitude"] <= e)
-    ]
-    return df.reset_index(drop=True)
+    return filter_by_bbox(df, n, s, e, w)
 
 
 def nexgddp_geojson(
@@ -1221,23 +1127,29 @@ def nexgddp_geojson(
     geojson_file: Union[str, os.PathLike[str]],
     months: Optional[Sequence[int]] = None,
     frequency: str = "daily",
+    accumulation: str = "total",
     version: str = "latest",
     convert_units: bool = True,
     use_cache: bool = True,
     timeout: int = 300,
     retry_attempts: int = 3,
 ) -> pd.DataFrame:
-    """Download NASA NEX-GDDP-CMIP6 0.25-degree projections for a GeoJSON polygon."""
-    parsed = _validate_inputs(
-        variables, scenario, model, start_year, end_year, months, frequency, version
-    )
-    path_str = os.fspath(geojson_file)
-    if not os.path.isfile(path_str):
-        raise FileNotFoundError(f"GeoJSON file not found: {path_str}")
+    """Download NASA NEX-GDDP-CMIP6 0.25-degree projections for a GeoJSON polygon.
 
-    region = gpd.read_file(path_str)
-    if region.crs is not None and region.crs != "EPSG:4326":
-        region = region.to_crs("EPSG:4326")
+    ``accumulation`` is as in :func:`nexgddp_bbox`.
+    """
+    parsed = _validate_inputs(
+        variables,
+        scenario,
+        model,
+        start_year,
+        end_year,
+        months,
+        frequency,
+        version,
+        accumulation,
+    )
+    region = read_region(geojson_file)
     xmin, ymin, xmax, ymax = region.total_bounds
     n = min(90.0, float(ymax) + 0.3)
     s = max(-90.0, float(ymin) - 0.3)
@@ -1262,27 +1174,29 @@ def nexgddp_point(
     longitude: float,
     months: Optional[Sequence[int]] = None,
     frequency: str = "daily",
+    accumulation: str = "total",
     version: str = "latest",
     convert_units: bool = True,
     use_cache: bool = True,
     timeout: int = 300,
     retry_attempts: int = 3,
 ) -> pd.DataFrame:
-    """Download NASA NEX-GDDP-CMIP6 0.25-degree projections at the nearest grid cell."""
+    """Download NASA NEX-GDDP-CMIP6 0.25-degree projections at the nearest grid cell.
+
+    ``accumulation`` is as in :func:`nexgddp_bbox`.
+    """
     parsed = _validate_inputs(
-        variables, scenario, model, start_year, end_year, months, frequency, version
+        variables,
+        scenario,
+        model,
+        start_year,
+        end_year,
+        months,
+        frequency,
+        version,
+        accumulation,
     )
-    lat = float(latitude)
-    lon = float(longitude)
-    if not (
-        math.isfinite(lat)
-        and -90.0 <= lat <= 90.0
-        and math.isfinite(lon)
-        and -180.0 <= lon <= 180.0
-    ):
-        raise ValueError(
-            "Invalid coordinates: latitude must be in [-90, 90] and longitude in [-180, 180]."
-        )
+    lat, lon = validate_point(latitude, longitude)
 
     n = min(90.0, lat + 0.5)
     s = max(-90.0, lat - 0.5)
@@ -1295,19 +1209,7 @@ def nexgddp_point(
     if df.empty:
         return df
 
-    pts = df[["latitude", "longitude"]].drop_duplicates().reset_index(drop=True)
-    dists = [
-        haversine_km(lat, lon, float(plat), float(plon))
-        for plat, plon in zip(
-            pts["latitude"].to_numpy(dtype=float),
-            pts["longitude"].to_numpy(dtype=float),
-        )
-    ]
-    best = pts.iloc[int(np.argmin(dists))]
-    out = df[
-        (df["latitude"] == best["latitude"]) & (df["longitude"] == best["longitude"])
-    ]
-    return pd.DataFrame(out.reset_index(drop=True))
+    return nearest_cell(df, lat, lon).reset_index(drop=True)
 
 
 def nexgddp_heat_stress(
@@ -1343,10 +1245,9 @@ def nexgddp_heat_stress(
     automatically.
 
     Note:
-        Uses daily-mean ``tas`` paired with daily-mean ``hurs`` (do not pair
-        ``tasmax`` with daily-mean ``hurs``, which overstates afternoon peak
-        wet-bulb temperature). Defaults to ``version="latest"`` (v2.0) to avoid
-        v1.0 humidity artifacts.
+        Pairs daily-mean ``tas`` with daily-mean ``hurs``; ``tasmax`` with
+        daily-mean ``hurs`` overstates the afternoon wet-bulb temperature. The
+        v1.0 files have humidity artifacts.
     """
     if data is None:
         if scenario is None or model is None or start_year is None or end_year is None:
@@ -1354,57 +1255,30 @@ def nexgddp_heat_stress(
                 "Provide either `data` or (`scenario`, `model`, `start_year`, `end_year`)."
             )
         req_vars = ["tas", "hurs", "sfcWind"] + (["rsds"] if solar_load else [])
+        common: Dict[str, Any] = {
+            "variables": req_vars,
+            "scenario": scenario,
+            "model": model,
+            "start_year": start_year,
+            "end_year": end_year,
+            "months": months,
+            "version": version,
+            "use_cache": use_cache,
+            "timeout": timeout,
+            "retry_attempts": retry_attempts,
+        }
         if geojson_file is not None:
-            data = nexgddp_geojson(
-                variables=req_vars,
-                scenario=scenario,
-                model=model,
-                start_year=start_year,
-                end_year=end_year,
-                geojson_file=geojson_file,
-                months=months,
-                frequency="daily",
-                version=version,
-                convert_units=True,
-                use_cache=use_cache,
-                timeout=timeout,
-                retry_attempts=retry_attempts,
-            )
+            data = nexgddp_geojson(geojson_file=geojson_file, **common)
         elif latitude is not None and longitude is not None:
-            data = nexgddp_point(
-                variables=req_vars,
-                scenario=scenario,
-                model=model,
-                start_year=start_year,
-                end_year=end_year,
-                latitude=latitude,
-                longitude=longitude,
-                months=months,
-                frequency="daily",
-                version=version,
-                convert_units=True,
-                use_cache=use_cache,
-                timeout=timeout,
-                retry_attempts=retry_attempts,
-            )
-        elif all(v is not None for v in (north, south, east, west)):
+            data = nexgddp_point(latitude=latitude, longitude=longitude, **common)
+        elif (
+            north is not None
+            and south is not None
+            and east is not None
+            and west is not None
+        ):
             data = nexgddp_bbox(
-                variables=req_vars,
-                scenario=scenario,
-                model=model,
-                start_year=start_year,
-                end_year=end_year,
-                north=float(north),  # type: ignore[arg-type]
-                south=float(south),  # type: ignore[arg-type]
-                east=float(east),  # type: ignore[arg-type]
-                west=float(west),  # type: ignore[arg-type]
-                months=months,
-                frequency="daily",
-                version=version,
-                convert_units=True,
-                use_cache=use_cache,
-                timeout=timeout,
-                retry_attempts=retry_attempts,
+                north=north, south=south, east=east, west=west, **common
             )
         else:
             raise ValueError(

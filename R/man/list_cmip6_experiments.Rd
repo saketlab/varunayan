@@ -17,8 +17,8 @@ A data.frame with columns: \code{experiment}, \code{label}, \code{start_year},
 \code{end_year}, \code{description}.
 }
 \description{
-Returns all 9 experiments (historical and Shared Socioeconomic Pathways)
-available in the Copernicus CDS \code{projections-cmip6} dataset.
+Returns the experiments (historical and Shared Socioeconomic Pathways) in
+the Copernicus CDS \code{projections-cmip6} dataset.
 }
 \examples{
 list_cmip6_experiments()

@@ -331,8 +331,7 @@ filter_imd_by_bbox <- function(data, north, south, east, west) {
   }
   if (!validate_bbox(north, south, east, west)) stop("Invalid bounding box coordinates")
 
-  filtered <- data[data$latitude >= south & data$latitude <= north &
-    data$longitude >= west & data$longitude <= east, ]
+  filtered <- .filter_bbox(data, north, south, east, west)
 
   message(sprintf(fmt = "Filtered %s points to %s in the bounding box", nrow(x = data), nrow(x = filtered)))
   filtered
@@ -367,8 +366,10 @@ filter_imd_by_geojson <- function(data, geojson_file) {
 #' Aggregate IMD data by temporal frequency
 #'
 #' @param data data.frame with IMD data
-#' @param frequency Character string: "daily", "monthly", "yearly"
-#' @return A data.frame with columns `date` (first day of each month or year), `latitude`, `longitude` and the value column, summed for rainfall and averaged for temperature. Returned unchanged when `frequency = "daily"`.
+#' @param frequency Character string: "daily", "weekly", "monthly", "yearly"
+#' @param accumulation For rainfall: `"total"` (default, the sum over each period) or `"daily_mean"` (the mean daily rainfall, mm/day). Temperature is always averaged.
+#' @return A data.frame with columns `date` (first day of each week, month or
+#'   year; weeks start on Monday), `latitude`, `longitude` and the value column: rainfall as set by `accumulation`, temperature averaged. Returned unchanged when `frequency = "daily"`.
 #' @export
 #' @examples
 #' imd <- data.frame(
@@ -376,20 +377,26 @@ filter_imd_by_geojson <- function(data, geojson_file) {
 #'   latitude = 20.5, longitude = c(73.5, 79.5), rainfall = 1
 #' )
 #' aggregate_imd_by_frequency(imd, "monthly")
-aggregate_imd_by_frequency <- function(data, frequency = "daily") {
+aggregate_imd_by_frequency <- function(data, frequency = "daily", accumulation = "total") {
+  .check_accumulation(accumulation)
   if (!"date" %in% names(data)) stop("Data must contain a 'date' column")
   freq <- tolower(x = frequency)
   if (freq == "daily") {
     return(data)
   }
+  if (!freq %in% c("weekly", "monthly", "yearly")) stop("Unknown frequency '", frequency, "'", call. = FALSE)
 
   value_col <- setdiff(x = names(x = data), y = c("date", "latitude", "longitude"))[1]
   if (is.na(value_col)) stop("Cannot find a value column in the data")
 
-  agg_fun <- if (value_col == "rainfall") sum else mean
+  agg_fun <- if (value_col == "rainfall" && accumulation == "total") sum else mean
   DT <- as.data.table(data)
   DT[, date := as.Date(date)]
-  DT[, date := date - (if (freq == "yearly") yday(date) else mday(date)) + 1L]
+  DT[, date := date - switch(freq,
+    weekly = as.integer(format(date, "%u")),
+    monthly = mday(date),
+    yearly = yday(date)
+  ) + 1L]
   aggregated <- DT[, .(value = agg_fun(get(..value_col), na.rm = TRUE)), by = .(date, latitude, longitude)]
   setorder(aggregated, date, latitude, longitude)
   setnames(aggregated, "value", value_col)

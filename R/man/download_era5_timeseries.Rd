@@ -33,8 +33,8 @@ download_era5_timeseries(
 \item{verbose}{If TRUE, print detailed progress messages.}
 }
 \value{
-data.frame with the datetime, latitude, longitude, variable, and value
-columns. The values are in the original ERA5 units.
+data.frame with the datetime, latitude and longitude (of the grid
+cell), variable, and value columns. The values are in the original ERA5 units.
 }
 \description{
 This function gets \code{reanalysis-era5-single-levels-timeseries}. This endpoint

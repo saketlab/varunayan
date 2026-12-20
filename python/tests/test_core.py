@@ -2,8 +2,8 @@ import datetime as dt
 import sys
 import unittest.mock as mock
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-from unittest.mock import MagicMock, patch
+from typing import Any, Dict, List
+from unittest.mock import ANY, MagicMock, patch
 
 import numpy as np
 import pandas as pd
@@ -11,13 +11,18 @@ import pytest
 import xarray as xr
 
 from varunayan.core import (
+    CDSRequestFailed,
     ProcessingParams,
+    _chunk_size,
+    _era5_chunks,
+    _monthly_means,
+    _split_chunk,
+    _to_period_start,
     aggregate_and_save,
     download_with_retry,
     era5ify_bbox,
     era5ify_geojson,
     era5ify_point,
-    load_and_validate_geojson,
     parse_date,
     print_bounding_box,
     print_processing_header,
@@ -102,19 +107,6 @@ def test_validate_inputs(basic_params: ProcessingParams):
         )
         validate_inputs(invalid_params)
 
-    # Test invalid case - no geojson file at directory location
-    with pytest.raises(FileNotFoundError):
-        invalid_params = ProcessingParams(
-            request_id="test",
-            variables=basic_params.variables,
-            start_date=dt.datetime(2020, 1, 1),
-            end_date=dt.datetime(2020, 1, 2),
-            frequency=basic_params.frequency,
-            resolution=basic_params.resolution,
-            geojson_file="yay.json",
-        )
-        validate_inputs(invalid_params)
-
 
 def test_download_with_retry_success(basic_params: ProcessingParams, tmp_path: Path):
     # Setup test file
@@ -196,18 +188,7 @@ def test_process_time_chunks_no_chunking(
 ):
     mock_process.return_value = pd.DataFrame({"test": [1, 2, 3]})
 
-    # Create a mock download function
-    def mock_proc_func(
-        params: ProcessingParams,
-        chunk_num: Optional[int] = None,
-        total_chunks: Optional[int] = None,
-    ):
-        return mock_process(params)
-
-    def mock_down_func():
-        return None
-
-    result = process_time_chunks(basic_params, mock_down_func, mock_proc_func)
+    result = process_time_chunks(basic_params, mock_process)
     assert isinstance(result, pd.DataFrame)
     assert len(result) == 3
 
@@ -218,26 +199,15 @@ def test_process_time_chunks_no_chunking_mo(
 ):
     mock_process.return_value = pd.DataFrame({"test": [1, 2, 3]})
 
-    # Create a mock download function
-    def mock_proc_func(
-        params: ProcessingParams,
-        chunk_num: Optional[int] = None,
-        total_chunks: Optional[int] = None,
-    ):
-        return mock_process(params)
-
-    def mock_down_func():
-        return None
-
-    result = process_time_chunks(basic_params_mo, mock_down_func, mock_proc_func)
+    result = process_time_chunks(basic_params_mo, mock_process)
     assert isinstance(result, pd.DataFrame)
     assert len(result) == 3
 
 
-@patch("time.sleep")
+@patch("varunayan.core._chunk_size", return_value=14)
 @patch("varunayan.core.process_era5_data")
 def test_process_time_chunks_with_chunking(
-    mock_process: MagicMock, basic_params: ProcessingParams
+    mock_process: MagicMock, _chunk: MagicMock, basic_params: ProcessingParams
 ):
     mock_process.return_value = pd.DataFrame({"test": [1, 2, 3]})
 
@@ -255,25 +225,14 @@ def test_process_time_chunks_with_chunking(
         west=basic_params.west,
     )
 
-    # Create a mock download function
-    def mock_proc_func(
-        params: ProcessingParams,
-        chunk_num: Optional[int] = None,
-        total_chunks: Optional[int] = None,
-    ):
-        return mock_process(params)
-
-    def mock_down_func():
-        return None
-
-    result = process_time_chunks(chunk_params, mock_down_func, mock_proc_func)
+    result = process_time_chunks(chunk_params, mock_process)
     assert isinstance(result, pd.DataFrame)
 
 
-@patch("time.sleep")
+@patch("varunayan.core._chunk_size", return_value=14)
 @patch("varunayan.core.process_era5_data")
 def test_process_time_chunks_with_chunking_mo_pr(
-    mock_process: MagicMock, basic_params: ProcessingParams
+    mock_process: MagicMock, _chunk: MagicMock, basic_params: ProcessingParams
 ):
     mock_process.return_value = pd.DataFrame({"test": [1, 2, 3]})
 
@@ -292,18 +251,7 @@ def test_process_time_chunks_with_chunking_mo_pr(
         pressure_levels=["1000"],
     )
 
-    # Create a mock download function
-    def mock_proc_func(
-        params: ProcessingParams,
-        chunk_num: Optional[int] = None,
-        total_chunks: Optional[int] = None,
-    ):
-        return mock_process(params)
-
-    def mock_down_func():
-        return None
-
-    result = process_time_chunks(chunk_params, mock_down_func, mock_proc_func)
+    result = process_time_chunks(chunk_params, mock_process)
     assert isinstance(result, pd.DataFrame)
 
 
@@ -342,37 +290,6 @@ def test_era5ify_bbox(mock_process: MagicMock):
     mock_process.assert_called_once()
 
 
-def test_load_and_validate_geojson():
-    """Test loading and validating a GeoJSON file without file system operations"""
-    # Mock the file reading and JSON loading
-    mock_geojson = {
-        "type": "FeatureCollection",
-        "features": [
-            {
-                "type": "Feature",
-                "properties": {},
-                "geometry": {
-                    "type": "Polygon",
-                    "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]],
-                },
-            }
-        ],
-    }
-
-    with (
-        patch("varunayan.core.load_json_with_encoding", return_value=mock_geojson),
-        patch("varunayan.core.is_valid_geojson", return_value=True),
-        patch("varunayan.core.logger") as mock_logger,
-    ):
-        # We don't need a real file path since we're mocking everything
-        result = load_and_validate_geojson("dummy_path.json")
-
-        assert result == mock_geojson
-        mock_logger.debug.assert_called_with(
-            "\x1b[0;32m✓ GeoJSON loaded successfully\x1b[0m"
-        )
-
-
 def test_print_bounding_box():
     """Test printing bounding box information"""
     params = ProcessingParams(
@@ -409,7 +326,7 @@ def test_print_processing_strategy_monthly():
         print_processing_strategy(params)
 
         mock_logger.debug.assert_any_call("Using monthly dataset: True")
-        mock_logger.debug.assert_any_call("Total months to process: 12")
+        mock_logger.debug.assert_any_call("CDS requests: 1")
 
 
 def test_print_processing_strategy_daily():
@@ -426,22 +343,7 @@ def test_print_processing_strategy_daily():
         print_processing_strategy(params)
 
         mock_logger.debug.assert_any_call("Using monthly dataset: False")
-        mock_logger.debug.assert_any_call("Total days to process: 14")
-
-
-@patch("os.path.exists", return_value=True)
-def test_validate_inputs_with_geojson(mock_exists: MagicMock):
-    """Test input validation with GeoJSON file"""
-    params = ProcessingParams(
-        request_id="test",
-        variables=["t2m"],
-        start_date=dt.datetime(2020, 1, 1),
-        end_date=dt.datetime(2020, 1, 2),
-        geojson_file="test.json",
-    )
-
-    # Should not raise any exceptions
-    validate_inputs(params)
+        mock_logger.debug.assert_any_call("CDS requests: 1")
 
 
 def test_validate_inputs_pressure_levels():
@@ -466,17 +368,18 @@ def test_validate_inputs_pressure_levels():
 @patch("varunayan.core.validate_inputs")
 @patch("varunayan.core.process_time_chunks")
 def test_process_era5(
-    mock_print_bbox: MagicMock,
-    mock_footer: MagicMock,
-    mock_header: MagicMock,
-    mock_validate: MagicMock,
     mock_process: MagicMock,
+    mock_validate: MagicMock,
+    mock_header: MagicMock,
+    mock_footer: MagicMock,
+    mock_print_bbox: MagicMock,
     mock_agg: MagicMock,
 ):
     """Test main process_era5 function with mocked dependencies"""
     # Setup mock return values
     mock_df = pd.DataFrame({"test": [1, 2, 3]})
     mock_agg.return_value = mock_df
+    mock_process.return_value = mock_df
 
     # Create test params
     params = ProcessingParams(
@@ -507,7 +410,6 @@ def test_print_processing_header_pressure():
         start_date=dt.datetime(2020, 1, 1),
         end_date=dt.datetime(2020, 1, 2),
         pressure_levels=["500", "850"],
-        geojson_file="jfile.json",
     )
 
     with patch("varunayan.core.always_logger") as mock_logger:
@@ -564,9 +466,8 @@ def test_process_era5_data_single_level_success(
 
     # Verify function calls
     mock_download.assert_called_once()
-    mock_extract.assert_called_once_with("/tmp/test_request.zip")
+    mock_extract.assert_called_once_with("/tmp/test_request.zip", ANY)
     mock_open_dataset.assert_called_once_with(mock_nc_file)
-    mock_logger.info.assert_called()
 
 
 @patch("varunayan.core.logger")
@@ -834,50 +735,6 @@ def test_process_era5_data_file_processing_error(
 @patch("varunayan.core.extract_download")
 @patch("varunayan.core.download_with_retry")
 @patch("xarray.open_dataset")
-def test_process_era5_data_with_chunk_info(
-    mock_open_dataset: MagicMock,
-    mock_download: MagicMock,
-    mock_extract: MagicMock,
-    mock_logger: MagicMock,
-    basic_params: ProcessingParams,
-):
-    """Test processing with chunk information"""
-    # Setup mock data
-    mock_nc_file = "/tmp/test_data.nc"
-    mock_download.return_value = "/tmp/test_request_chunk1.zip"
-    mock_extract.return_value = [mock_nc_file]
-
-    # Create mock dataset
-    mock_ds = xr.Dataset(
-        {"t2m": (["valid_time", "latitude", "longitude"], np.random.rand(24, 2, 2))},
-        coords={
-            "valid_time": pd.date_range("2020-01-01", periods=24, freq="h"),
-            "latitude": [37.5, 38.0],
-            "longitude": [-122.5, -122.0],
-        },
-    )
-
-    mock_open_dataset.return_value = mock_ds
-
-    # Call the function with chunk info
-    chunk_info = (1, 3)  # Chunk 1 of 3
-    result = process_era5_data(basic_params, chunk_info)
-
-    # Assertions
-    assert isinstance(result, pd.DataFrame)
-    assert len(result) > 0
-
-    # Verify that chunk ID was used in download
-    mock_download.assert_called_once()
-    call_args = mock_download.call_args
-    # The chunk_id should be passed as the third argument
-    assert "chunk1" in str(call_args)
-
-
-@patch("varunayan.core.logger")
-@patch("varunayan.core.extract_download")
-@patch("varunayan.core.download_with_retry")
-@patch("xarray.open_dataset")
 def test_process_era5_data_all_files_fail(
     mock_open_dataset: MagicMock,
     mock_download: MagicMock,
@@ -1116,11 +973,11 @@ def test_era5ify_point_nearest_cell(mock_bbox: MagicMock):
     )
 
     kwargs = mock_bbox.call_args.kwargs
-    # The box is lat/lon +- 0.5, snapped outward to the 0.25 degree grid.
-    assert kwargs["north"] == pytest.approx(38.5)
-    assert kwargs["south"] == pytest.approx(37.25)
-    assert kwargs["east"] == pytest.approx(-121.5)
-    assert kwargs["west"] == pytest.approx(-122.75)
+    # the 2 x 2 cells of the 0.25 degree grid around the point
+    assert kwargs["north"] == pytest.approx(38.0)
+    assert kwargs["south"] == pytest.approx(37.75)
+    assert kwargs["east"] == pytest.approx(-122.0)
+    assert kwargs["west"] == pytest.approx(-122.25)
     assert kwargs["resolution"] == 0.25
     # Nearest cell to (37.8, -122.1) by hand: (37.75, -122.0)
     assert len(result) == 2
@@ -1190,4 +1047,229 @@ def test_era5ify_point_invalid_coordinates(lat: float, lon: float):
             end_date="2020-01-02",
             lat=lat,
             lon=lon,
+        )
+
+
+def test_chunk_size_follows_cds_field_limits():
+    def size(n_vars, frequency, levels=None):
+        return _chunk_size(
+            ProcessingParams(
+                request_id="r",
+                variables=["v"] * n_vars,
+                start_date=dt.datetime(2020, 1, 1),
+                end_date=dt.datetime(2020, 1, 2),
+                frequency=frequency,
+                pressure_levels=levels,
+            )
+        )
+
+    # same values as R's compute_optimal_chunk_size: days, or years of monthly means
+    assert size(1, "hourly") == 366
+    assert size(3, "hourly") == 366
+    assert size(20, "daily") == 225
+    assert size(2, "monthly") == 30
+    assert size(40, "monthly") == 18
+    assert size(1, "hourly", ["500"] * 37) == 121
+
+
+def test_monthly_max_temperature_uses_hourly_requests():
+    params = ProcessingParams(
+        request_id="r",
+        variables=["maximum_2m_temperature_since_previous_post_processing"],
+        start_date=dt.datetime(2020, 1, 1),
+        end_date=dt.datetime(2020, 12, 31),
+        frequency="monthly",
+        north=11.0,
+        south=9.0,
+        east=71.0,
+        west=69.0,
+    )
+    assert not _monthly_means(params)
+    assert [p.product for p in _era5_chunks(params)] == ["hourly"]
+    assert _chunk_size(params) == 366
+    params.variables = ["2m_temperature"]
+    assert _monthly_means(params) and _chunk_size(params) == 30
+
+
+def test_monthly_chunks_request_only_the_months_asked_for():
+    params = ProcessingParams(
+        request_id="r",
+        variables=[
+            "2m_temperature",
+            "maximum_2m_temperature_since_previous_post_processing",
+        ],
+        start_date=dt.datetime(2020, 7, 10),
+        end_date=dt.datetime(2023, 2, 15),
+        frequency="yearly",
+    )
+    spans = [
+        (
+            p.variables[0][:2],
+            p.product,
+            p.shift,
+            f"{p.start_date:%Y-%m-%d}",
+            f"{p.end_date:%Y-%m-%d}",
+        )
+        for p in _era5_chunks(params)
+    ]
+    # the same chunks as R's .era5_chunks()
+    assert spans[:3] == [
+        ("2m", "monthly", False, "2020-07-10", "2020-12-31"),
+        ("2m", "monthly", False, "2021-01-01", "2022-12-31"),
+        ("2m", "monthly", False, "2023-01-01", "2023-02-15"),
+    ]
+    assert spans[3] == ("ma", "hourly", True, "2020-07-10", "2021-07-10")
+    assert spans[-1][4] == "2023-02-15" and len(spans) == 6
+
+
+def test_daily_statistics_a_year_at_a_time():
+    params = ProcessingParams(
+        request_id="r",
+        variables=[
+            "total_precipitation",
+            "2m_temperature",
+            "maximum_2m_temperature_since_previous_post_processing",
+        ],
+        start_date=dt.datetime(2020, 12, 30),
+        end_date=dt.datetime(2021, 1, 2),
+        frequency="weekly",
+    )
+    spans = [
+        f"{p.statistic} {'+'.join(p.variables)} {p.start_date:%Y-%m-%d} "
+        f"{p.end_date:%Y-%m-%d}"
+        for p in _era5_chunks(params)
+    ]
+    # the same chunks as R's .era5_chunks()
+    mx = "maximum_2m_temperature_since_previous_post_processing"
+    assert spans == [
+        f"daily_maximum {mx} 2020-12-30 2020-12-31",
+        f"daily_maximum {mx} 2021-01-01 2021-01-02",
+        "daily_mean 2m_temperature 2020-12-30 2020-12-31",
+        "daily_mean 2m_temperature 2021-01-01 2021-01-02",
+        "daily_sum total_precipitation 2020-12-30 2020-12-31",
+        "daily_sum total_precipitation 2021-01-01 2021-01-02",
+    ]
+
+    # off the native grid, hourly data with the hour before each day
+    params.resolution = 0.5
+    params.variables = ["2m_temperature", "tp"]
+    (hourly,) = _era5_chunks(_with_dates(params, 2023, 1, 31))
+    assert (hourly.product, hourly.shift) == ("hourly", True)
+    params.variables = ["2m_temperature"]
+    assert not _era5_chunks(_with_dates(params, 2023, 1, 31))[0].shift
+
+
+def _with_dates(p: ProcessingParams, year: int, month: int, last: int):
+    p.start_date = dt.datetime(year, month, 1)
+    p.end_date = dt.datetime(year, month, last)
+    return p
+
+
+def test_to_period_start_gives_midnight_to_the_day_before():
+    hours = pd.date_range("2023-07-10", periods=49, freq="h")
+    wide = pd.DataFrame(
+        {
+            "valid_time": hours,
+            "latitude": 0.0,
+            "longitude": 0.0,
+            "tp": 1.0,
+            "t2m": 300.0,
+        }
+    )
+    out = _to_period_start(wide, dt.datetime(2023, 7, 10), dt.datetime(2023, 7, 10))
+    # as R's .to_period_start(): 01:00 to 00:00 of the next day for tp
+    tp = out.dropna(subset=["tp"])
+    assert len(tp) == 24
+    assert tp["valid_time"].min() == pd.Timestamp("2023-07-10 00:00")
+    assert tp["valid_time"].max() == pd.Timestamp("2023-07-10 23:00")
+    assert out["t2m"].notna().sum() == 24
+    same = _to_period_start(
+        wide, dt.datetime(2023, 7, 10), dt.datetime(2023, 7, 10), shift=False
+    )
+    assert len(same) == 24
+
+
+def test_split_chunk_keeps_whole_years_and_months():
+    d = dt.datetime
+    assert _split_chunk(d(2001, 1, 1), d(2010, 12, 31), True, 0) == [
+        (d(2001, 1, 1), d(2005, 12, 31)),
+        (d(2006, 1, 1), d(2010, 12, 31)),
+    ]
+    assert _split_chunk(d(2001, 3, 1), d(2001, 4, 30), True, 0) == [
+        (d(2001, 3, 1), d(2001, 3, 31)),
+        (d(2001, 4, 1), d(2001, 4, 30)),
+    ]
+    with pytest.raises(ValueError, match="Cannot divide"):
+        _split_chunk(d(2001, 3, 1), d(2001, 3, 31), True, 0)
+    with pytest.raises(ValueError, match="still too large"):
+        _split_chunk(d(2001, 3, 1), d(2001, 3, 20), False, 0)
+
+
+def test_refused_daily_statistics_fall_back_to_hourly_days():
+    params = ProcessingParams(
+        request_id="r",
+        variables=["total_precipitation"],
+        start_date=dt.datetime(2023, 7, 10),
+        end_date=dt.datetime(2023, 7, 10),
+        frequency="daily",
+    )
+    seen = []
+
+    def process(p):
+        seen.append((p.product, p.statistic, p.shift))
+        if p.product == "daily":
+            raise CDSRequestFailed("Maximum number queued requests for this dataset")
+        return pd.DataFrame({"valid_time": [pd.Timestamp("2023-07-10")]})
+
+    out = process_time_chunks(params, process)
+    # as R: one try at the daily sum, then hourly data with the hour before
+    assert seen == [("daily", "daily_sum", False), ("hourly", None, True)]
+    assert len(out) == 1
+
+
+def test_shifted_chunk_requests_the_next_day():
+    params = ProcessingParams(
+        request_id="r",
+        variables=["total_precipitation"],
+        start_date=dt.datetime(2023, 7, 10),
+        end_date=dt.datetime(2023, 7, 10),
+        frequency="daily",
+        product="hourly",
+    )
+    download = MagicMock(return_value="f.nc")
+    download_with_retry(download, params)
+    assert download.call_args.kwargs["end_date"] == dt.datetime(2023, 7, 11)
+
+
+def test_months_of_extremes_match_the_hourly_result():
+    from varunayan.core import _process_to_months
+    from varunayan.processing.grid_output import to_long_grid
+
+    times = pd.date_range("2020-01-30", "2020-03-02 23:00", freq="h")
+    rng = np.random.default_rng(0)
+    wide = pd.DataFrame(
+        {
+            "valid_time": np.repeat(times, 2),
+            "latitude": 10.0,
+            "longitude": np.tile([70.0, 70.25], len(times)),
+            "mx2t": rng.normal(300, 5, 2 * len(times)),
+            "mn2t": rng.normal(290, 5, 2 * len(times)),
+            "expver": "0001",
+        }
+    )
+    wide.loc[wide["longitude"] == 70.25, "mn2t"] = np.nan
+    params = ProcessingParams(
+        request_id="r",
+        variables=["maximum_2m_temperature_since_previous_post_processing"],
+        start_date=dt.datetime(2020, 1, 30),
+        end_date=dt.datetime(2020, 3, 2),
+        frequency="monthly",
+    )
+    with patch("varunayan.core.process_era5_data", return_value=wide):
+        reduced = _process_to_months(params)
+    assert len(reduced) == 6
+    for frequency in ("monthly", "yearly"):
+        pd.testing.assert_frame_equal(
+            to_long_grid(reduced, frequency, dropna=True),
+            to_long_grid(wide, frequency, dropna=True),
         )

@@ -6,20 +6,16 @@ import re
 import tempfile
 import warnings
 from datetime import datetime, timedelta
-from typing import Optional
 
 import numpy as np
 import pandas as pd
 
-from ._geo_utils import (
-    download_and_decompress_gz,
-    filter_by_geojson,
-    get_or_create_cache_dir,
-)
+from ._geo_utils import download_and_decompress_gz, filter_by_bbox, filter_by_geojson
+from .cache import source_cache_dir
 
 logger = logging.getLogger(__name__)
 
-_BASE_URL = "http://www.metoffice.gov.uk/hadobs/hadex3/data"
+_BASE_URL = "https://www.metoffice.gov.uk/hadobs/hadex3/data"
 _YEAR_START = 1901
 _YEAR_END = 2018
 
@@ -86,14 +82,6 @@ _81_10_INDICES = [
     "R95pTOT",
     "R99pTOT",
 ]
-
-_CACHE_DIR: Optional[str] = None
-
-
-def _get_cache_dir() -> str:
-    global _CACHE_DIR
-    _CACHE_DIR = get_or_create_cache_dir("hadex3_", _CACHE_DIR)
-    return _CACHE_DIR
 
 
 def _build_url(index: str, frequency: str, baseline: str) -> str:
@@ -283,19 +271,18 @@ def hadex3_bbox(
 ) -> pd.DataFrame:
     """Download HadEX3 data filtered to a bounding box."""
     _validate(index, frequency, baseline, start_year, end_year)
-    cdir = _get_cache_dir() if use_cache else tempfile.mkdtemp(prefix="hadex3_")
+    cdir = (
+        str(source_cache_dir("hadex3"))
+        if use_cache
+        else tempfile.mkdtemp(prefix="hadex3_")
+    )
     nc_path = download_and_decompress_gz(_build_url(index, frequency, baseline), cdir)
     logger.info("Reading NetCDF for %s (%s)...", index, frequency)
     df = _read_nc(nc_path, index, frequency)
     df = df[(df["year"] >= start_year) & (df["year"] <= end_year)]
-    df = df[
-        (df["latitude"] >= south)
-        & (df["latitude"] <= north)
-        & (df["longitude"] >= west)
-        & (df["longitude"] <= east)
-    ]
+    df = filter_by_bbox(df, north, south, east, west)
     logger.info("Filtered to %d data points.", len(df))
-    return df.reset_index(drop=True)
+    return df
 
 
 def hadex3_geojson(
@@ -311,7 +298,11 @@ def hadex3_geojson(
     _validate(index, frequency, baseline, start_year, end_year)
     if not os.path.isfile(geojson_file):
         raise FileNotFoundError(f"GeoJSON file not found: {geojson_file}")
-    cdir = _get_cache_dir() if use_cache else tempfile.mkdtemp(prefix="hadex3_")
+    cdir = (
+        str(source_cache_dir("hadex3"))
+        if use_cache
+        else tempfile.mkdtemp(prefix="hadex3_")
+    )
     nc_path = download_and_decompress_gz(_build_url(index, frequency, baseline), cdir)
     logger.info("Reading NetCDF for %s (%s)...", index, frequency)
     df = _read_nc(nc_path, index, frequency)

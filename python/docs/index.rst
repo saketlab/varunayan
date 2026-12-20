@@ -113,6 +113,8 @@ Jupyter Notebooks
    notebooks/05_heat_stress
    notebooks/06_public_interest
    notebooks/07_diurnal_cycle
+   notebooks/08_vegetation
+   notebooks/09_climate_projections
 
 API Reference
 =============

@@ -1,7 +1,5 @@
 import json
 import logging
-import os
-import tempfile
 from typing import Any, Dict, List, Tuple
 
 import requests
@@ -58,10 +56,7 @@ def get_bounding_box(geojson_data: Dict[str, Any]) -> Tuple[float, float, float,
     Returns:
         Tuple of (west, south, east, north) coordinates
     """
-    if "bbox" in geojson_data:
-        bbox = geojson_data["bbox"]
-        return (bbox[0], bbox[1], bbox[2], bbox[3])
-
+    # from the coordinates, as R's sf::st_bbox(); a stored "bbox" can be 3-D or stale
     all_coords: List[List[float]] = []
 
     if geojson_data["type"] == "Feature":
@@ -237,12 +232,13 @@ def convert_to_geojson(json_data: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     bbox_value = json_data.get("bbox")
-    if isinstance(bbox_value, list) and len(bbox_value) >= 4:
-        west: float = float(bbox_value[0])
-        south: float = float(bbox_value[1])
-        east: float = float(bbox_value[2])
-        north: float = float(bbox_value[3])
-        return create_geojson_from_bbox(west, south, east, north)
+    if isinstance(bbox_value, list) and len(bbox_value) in (4, 6):
+        # a 3-D bbox is [west, south, min height, east, north, max height]
+        w, s_, e, n = (
+            bbox_value[i]
+            for i in ((0, 1, 2, 3) if len(bbox_value) == 4 else (0, 1, 3, 4))
+        )
+        return create_geojson_from_bbox(float(w), float(s_), float(e), float(n))
 
     keys = [k.lower() for k in json_data.keys()]
     if all(k in keys for k in ["north", "south", "east", "west"]):
@@ -289,23 +285,3 @@ def create_geojson_from_bbox(
             "description": (f"Bounding box: N:{north}, W:{west}, S:{south}, E:{east}")
         },
     }
-
-
-def create_temp_geojson(geojson_data: Dict[str, Any], request_id: str) -> str:
-    """
-    Create a temporary GeoJSON file with the provided data.
-
-    Args:
-        geojson_data: Valid GeoJSON data
-        request_id: Unique identifier for the request (used in filename)
-
-    Returns:
-        Path to the created temporary file
-    """
-    temp_dir = tempfile.gettempdir()
-    output_path = os.path.join(temp_dir, f"{request_id}_temp_geojson.json")
-
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(geojson_data, f, indent=2)
-
-    return output_path

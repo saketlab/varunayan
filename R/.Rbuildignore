@@ -35,3 +35,5 @@
 ^inst/extdata/public_interest\.rds$
 ^inst/extdata/radial_years\.rds$
 ^inst/extdata/spatial_aggregation\.rds$
+^inst/extdata/vegetation\.rds$
+^inst/extdata/climate_projections\.rds$

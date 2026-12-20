@@ -17,7 +17,8 @@ imd_rainfall_point(
   frequency = "daily",
   save_raw = FALSE,
   output_dir = tempdir(),
-  use_cache = TRUE
+  use_cache = TRUE,
+  accumulation = "total"
 )
 }
 \arguments{
@@ -35,13 +36,15 @@ imd_rainfall_point(
 
 \item{resolution}{Spatial resolution: 0.25 or 1.0 degrees (default: 0.25).}
 
-\item{frequency}{Temporal frequency: "daily", "monthly", "yearly" (default: "daily").}
+\item{frequency}{Temporal frequency: "daily", "weekly", "monthly", "yearly" (default: "daily").}
 
 \item{save_raw}{If TRUE, keep the raw downloaded files (default: FALSE).}
 
 \item{output_dir}{Directory for the output files (default: tempdir()).}
 
 \item{use_cache}{If TRUE, use the cached data when it is available (default: TRUE).}
+
+\item{accumulation}{For weekly, monthly or yearly rainfall: \code{"total"} (default, the sum over each period) or \code{"daily_mean"} (the mean daily rainfall, mm/day).}
 }
 \value{
 data.frame with the rainfall series of the nearest cell.

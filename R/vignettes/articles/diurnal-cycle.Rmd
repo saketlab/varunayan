@@ -27,11 +27,11 @@ knitr::opts_chunk$set(
 )
 ```
 
-In this vignette, we compare the daily cycle of temperature, rainfall and
-humidity in Mumbai (on the coast) and Bengaluru (on the Deccan plateau, 900 m).
-We use `plot_radial_hourly()`, which draws hourly data as a 24-hour clock.
-Midnight is at the top and the hours go clockwise. Each ring is a month, with
-January at the centre, and each cell is the mean of that hour in that month.
+Mumbai is on the coast; Bengaluru is on the Deccan plateau at 900 m.
+`plot_radial_hourly()` draws their hourly temperature, rainfall and humidity as
+a 24-hour clock, with midnight at the top and the hours running clockwise. Each
+ring is a month, January at the centre, and each cell is the mean of that hour
+in that month.
 
 ```{r setup}
 library(varunayan)
@@ -70,9 +70,9 @@ plot_radial_hourly(hourly, "temp_c",
 )
 ```
 
-Both cities are warmest at 14:00. In Bengaluru, the day is 6 to 13 °C warmer
-than the night in every month. In Mumbai, the difference is 9 to 15 °C in
-winter and only 2 °C in July, when the monsoon clouds stop the daily cycle.
+Both cities are warmest at 14:00. Bengaluru's days are 6 to 13 °C warmer than
+its nights in every month. In Mumbai the difference is 9 to 15 °C in winter but
+only 2 °C in July, when monsoon cloud flattens the daily cycle.
 
 ## Rainfall
 
@@ -87,11 +87,11 @@ plot_radial_hourly(hourly, "precip_mm",
 )
 ```
 
-Mumbai gets rain from June to September, at all hours. Bengaluru gets rain in
-more months, mostly in the late afternoon: 16:30 to 17:30 in the monsoon, an
-hour earlier in October and November, and in the evening in April and May.
+In Mumbai, it rains from June to September, at any hour. In Bengaluru, it rains
+in more months, mostly in the late afternoon: 16:30 to 17:30 in the monsoon,
+later in October, earlier in November, and in the evening in April and May.
 
-To show each day, we use `plot_radial()` with `agg = "sum"`.
+`plot_radial()` with `agg = "sum"` shows each day.
 
 ```{r rain-calendar, fig.height = 6}
 plot_radial(hourly, "precip_mm",
@@ -109,13 +109,13 @@ plot_radial_hourly(hourly, "rh",
 )
 ```
 
-Humidity is lowest at 14:00 in both cities. In January, it falls from 91 % at
-05:00 to 35 % at 14:00 in Bengaluru. In July, Mumbai stays near 86 % all day.
+Humidity is lowest at 14:00 in both cities. In January in Bengaluru it falls from 91 % at 05:00 to 35 % at 14:00; in July,
+Mumbai stays between 86 % and 93 % all day.
 
 ## Ten years
 
-`plot_radial()` draws one ring per year. Here is the daily mean temperature
-for 2015 to 2024.
+`plot_radial()` draws one ring per year, here for the daily mean temperature
+from 2015 to 2024.
 
 ```{r years}
 daily <- readRDS(system.file("extdata", "radial_years.rds", package = "varunayan"))
@@ -128,5 +128,5 @@ plot_radial(daily, "temp_c",
 Bengaluru is warmest in April (27.8 °C) and Mumbai in May (31.0 °C). Mumbai
 has a second, smaller peak in October.
 
-Both functions take any column. Use `center = 0` for anomalies and
-`rings = "day"` for one ring per day.
+Both functions take any column. Use `center = 0` for anomalies, and
+`rings = "day"` in `plot_radial_hourly()` for one ring per day.

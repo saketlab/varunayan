@@ -10,10 +10,11 @@
 #' @param east Longitude of the east boundary.
 #' @param west Longitude of the west boundary.
 #' @param resolution Spatial resolution: 0.25 or 1.0 degrees (default: 0.25).
-#' @param frequency Temporal frequency: "daily", "monthly", "yearly" (default: "daily").
+#' @param frequency Temporal frequency: "daily", "weekly", "monthly", "yearly" (default: "daily").
 #' @param save_raw If TRUE, keep the raw downloaded files (default: FALSE).
 #' @param output_dir Directory for the output files (default: tempdir()).
 #' @param use_cache If TRUE, use the cached data when it is available (default: TRUE).
+#' @param accumulation For weekly, monthly or yearly rainfall: `"total"` (default, the sum over each period) or `"daily_mean"` (the mean daily rainfall, mm/day).
 #' @param ... Arguments that the aliases send to the primary function.
 #' @return A data.frame with columns `date`, `latitude`, `longitude` and `rainfall` (mm), restricted to the requested region and aggregated to `frequency`.
 #' @export
@@ -31,7 +32,8 @@ imd_rainfall_bbox <- function(request_id, start_year, end_year,
                               north, south, east, west,
                               resolution = 0.25, frequency = "daily",
                               save_raw = FALSE, output_dir = tempdir(),
-                              use_cache = TRUE) {
+                              use_cache = TRUE, accumulation = "total") {
+  .check_accumulation(accumulation)
   message("=== IMD Rainfall: Download and Process ===")
   message(sprintf(fmt = "Request ID: %s", request_id))
   message(sprintf(fmt = "Years: %s to %s", start_year, end_year))
@@ -68,7 +70,7 @@ imd_rainfall_bbox <- function(request_id, start_year, end_year,
   )
 
   if (frequency != "daily") {
-    filtered_data <- aggregate_imd_by_frequency(filtered_data, frequency)
+    filtered_data <- aggregate_imd_by_frequency(filtered_data, frequency, accumulation)
   }
 
   save_imd_results(
@@ -81,7 +83,7 @@ imd_rainfall_bbox <- function(request_id, start_year, end_year,
   )
 
   if (!save_raw) {
-    unlink(downloaded_files)
+    .drop_downloads(downloaded_files)
     message("Deleted the raw downloaded files")
   }
 
@@ -104,10 +106,11 @@ imd_rainfall_bbox <- function(request_id, start_year, end_year,
 #' @param latitude Latitude of the point.
 #' @param longitude Longitude of the point.
 #' @param resolution Spatial resolution: 0.25 or 1.0 degrees (default: 0.25).
-#' @param frequency Temporal frequency: "daily", "monthly", "yearly" (default: "daily").
+#' @param frequency Temporal frequency: "daily", "weekly", "monthly", "yearly" (default: "daily").
 #' @param save_raw If TRUE, keep the raw downloaded files (default: FALSE).
 #' @param output_dir Directory for the output files (default: tempdir()).
 #' @param use_cache If TRUE, use the cached data when it is available (default: TRUE).
+#' @param accumulation For weekly, monthly or yearly rainfall: `"total"` (default, the sum over each period) or `"daily_mean"` (the mean daily rainfall, mm/day).
 #' @param ... Arguments that the aliases send to the primary function.
 #' @return data.frame with the rainfall series of the nearest cell.
 #' @export
@@ -124,7 +127,8 @@ imd_rainfall_point <- function(request_id, start_year, end_year,
                                latitude, longitude,
                                resolution = 0.25, frequency = "daily",
                                save_raw = FALSE, output_dir = tempdir(),
-                               use_cache = TRUE) {
+                               use_cache = TRUE, accumulation = "total") {
+  .check_accumulation(accumulation)
   message("=== IMD Rainfall: Download and Process (point) ===")
   message(sprintf(fmt = "Request ID: %s", request_id))
   message(sprintf(fmt = "Point: lat %.4f, lon %.4f", latitude, longitude))
@@ -147,7 +151,7 @@ imd_rainfall_point <- function(request_id, start_year, end_year,
   data <- data[data$latitude == near_lat & data$longitude == near_lon, ]
   message(sprintf(fmt = "Nearest cell: lat %.3f, lon %.3f", near_lat, near_lon))
 
-  if (frequency != "daily") data <- aggregate_imd_by_frequency(data, frequency)
+  if (frequency != "daily") data <- aggregate_imd_by_frequency(data, frequency, accumulation)
 
   save_imd_results(
     data = data, request_id = request_id, var_type = "rainfall",
@@ -155,7 +159,7 @@ imd_rainfall_point <- function(request_id, start_year, end_year,
   )
 
   if (!save_raw) {
-    unlink(downloaded_files)
+    .drop_downloads(downloaded_files)
     message("Deleted the raw downloaded files")
   }
   message(sprintf(fmt = "Final dataset: %s data points", nrow(x = data)))
@@ -173,6 +177,7 @@ imd_rainfall_point <- function(request_id, start_year, end_year,
 #' @param save_raw If TRUE, keep the raw files (default: FALSE).
 #' @param output_dir Directory for the output files (default: tempdir()).
 #' @param use_cache If TRUE, use the cached data when it is available (default: TRUE).
+#' @param accumulation For weekly, monthly or yearly rainfall: `"total"` (default, the sum over each period) or `"daily_mean"` (the mean daily rainfall, mm/day).
 #' @param ... Arguments that the aliases send to the primary function.
 #' @return A data.frame with columns `date`, `latitude`, `longitude` and `rainfall` (mm), restricted to the requested region and aggregated to `frequency`.
 #' @export
@@ -185,7 +190,8 @@ imd_rainfall_point <- function(request_id, start_year, end_year,
 imd_rainfall_geojson <- function(request_id, start_year, end_year, geojson_file,
                                  resolution = 0.25, frequency = "daily",
                                  save_raw = FALSE, output_dir = tempdir(),
-                                 use_cache = TRUE) {
+                                 use_cache = TRUE, accumulation = "total") {
+  .check_accumulation(accumulation)
   message("=== IMD Rainfall: Download and Process ===")
   message(sprintf(fmt = "Request ID: %s", request_id))
   message(sprintf(fmt = "GeoJSON: %s", basename(path = geojson_file)))
@@ -229,7 +235,7 @@ imd_rainfall_geojson <- function(request_id, start_year, end_year, geojson_file,
   )
 
   if (frequency != "daily") {
-    filtered_data <- aggregate_imd_by_frequency(filtered_data, frequency)
+    filtered_data <- aggregate_imd_by_frequency(filtered_data, frequency, accumulation)
   }
 
   save_imd_results(
@@ -242,7 +248,7 @@ imd_rainfall_geojson <- function(request_id, start_year, end_year, geojson_file,
   )
 
   if (!save_raw) {
-    unlink(downloaded_files)
+    .drop_downloads(downloaded_files)
     message("Deleted the raw downloaded files")
   }
 
@@ -329,7 +335,7 @@ imd_temperature_bbox <- function(request_id, start_year, end_year,
   )
 
   if (!save_raw) {
-    unlink(downloaded_files)
+    .drop_downloads(downloaded_files)
     message("Deleted the raw downloaded files")
   }
 
@@ -408,7 +414,7 @@ imd_temperature_geojson <- function(request_id, start_year, end_year, geojson_fi
   )
 
   if (!save_raw) {
-    unlink(downloaded_files)
+    .drop_downloads(downloaded_files)
     message("Deleted the raw downloaded files")
   }
 

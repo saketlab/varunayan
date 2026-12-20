@@ -2,9 +2,8 @@
 #'
 #' Functions that download and process Coupled Model Intercomparison Project
 #' Phase 6 (CMIP6) climate projections from the Copernicus Climate Data Store
-#' (`projections-cmip6`). Supports historical runs and SSP scenarios across 58
-#' climate models, 51 variables, and monthly, daily, or fixed temporal
-#' resolutions.
+#' (`projections-cmip6`): historical runs and SSP scenarios at monthly, daily
+#' or fixed temporal resolution.
 #'
 #' @references
 #' Eyring et al. (2016) Overview of the Coupled Model Intercomparison Project
@@ -23,26 +22,9 @@
   "200", "250", "300", "400", "500", "600", "700", "850", "925", "1000"
 )
 
-.CMIP6_TEMP_VARS <- c(
-  "air_temperature",
-  "daily_maximum_near_surface_air_temperature",
-  "daily_minimum_near_surface_air_temperature",
-  "near_surface_air_temperature",
-  "sea_surface_temperature",
-  "surface_temperature",
-  "surface_temperature_of_sea_ice"
-)
-
-.CMIP6_FLUX_VARS <- c(
-  "evaporation_including_sublimation_and_transpiration",
-  "precipitation",
-  "snowfall_flux",
-  "total_runoff"
-)
-
 #' Variable catalog for Copernicus CDS CMIP6 projections
 #'
-#' Returns all 51 variables available in the Copernicus CDS `projections-cmip6`
+#' Returns the variables in the Copernicus CDS `projections-cmip6`
 #' dataset together with standard CMIP6 short names, units, pressure-level
 #' requirements, and ERA5 equivalents.
 #'
@@ -232,9 +214,12 @@ list_cmip6_variables <- function(...) {
   )
 }
 
+.CMIP6_TEMP_VARS <- with(list_cmip6_variables(), variable[raw_unit == "K" & unit != "K"])
+.CMIP6_FLUX_VARS <- with(list_cmip6_variables(), variable[raw_unit == "kg m-2 s-1" & unit == "mm/day"])
+
 #' Model catalog for Copernicus CDS CMIP6 projections
 #'
-#' Returns all 58 Global Climate Models (GCMs) available in the Copernicus CDS
+#' Returns the Global Climate Models (GCMs) in the Copernicus CDS
 #' `projections-cmip6` dataset.
 #'
 #' @param ... Arguments forwarded by PascalCase aliases.
@@ -300,8 +285,8 @@ list_cmip6_models <- function(...) {
 
 #' Experiment catalog for Copernicus CDS CMIP6 projections
 #'
-#' Returns all 9 experiments (historical and Shared Socioeconomic Pathways)
-#' available in the Copernicus CDS `projections-cmip6` dataset.
+#' Returns the experiments (historical and Shared Socioeconomic Pathways) in
+#' the Copernicus CDS `projections-cmip6` dataset.
 #'
 #' @param ... Arguments forwarded by PascalCase aliases.
 #' @return A data.frame with columns: `experiment`, `label`, `start_year`,
@@ -340,22 +325,13 @@ list_cmip6_experiments <- function(...) {
   )
 }
 
-# ---- Internal helpers ----
-
-.cmip6_haversine_km <- function(lat1, lon1, lat2, lon2) {
-  p1 <- lat1 * pi / 180
-  p2 <- lat2 * pi / 180
-  dp <- (lat2 - lat1) * pi / 180
-  dl <- (lon2 - lon1) * pi / 180
-  a <- sin(dp / 2)^2 + cos(p1) * cos(p2) * sin(dl / 2)^2
-  6371.0 * 2 * asin(pmin(1, sqrt(a)))
-}
-
 .validate_cmip6_inputs <- function(variables, experiment, model,
                                    start_year, end_year,
-                                   temporal_resolution, months, levels) {
+                                   temporal_resolution, months, levels,
+                                   accumulation = "total") {
+  .check_accumulation(accumulation)
   if (!is.character(temporal_resolution) || length(temporal_resolution) != 1L ||
-      !temporal_resolution %in% .CMIP6_TEMPORAL_RESOLUTIONS) {
+    !temporal_resolution %in% .CMIP6_TEMPORAL_RESOLUTIONS) {
     stop(
       "Invalid temporal_resolution: must be one of ",
       paste(.CMIP6_TEMPORAL_RESOLUTIONS, collapse = ", "),
@@ -405,7 +381,6 @@ list_cmip6_experiments <- function(...) {
     )
   }
 
-  # Resolution vs variable compatibility
   for (v in variables) {
     allowed <- trimws(strsplit(var_table$temporal_resolution[var_table$variable == v], ",")[[1]])
     if (!temporal_resolution %in% allowed) {
@@ -419,7 +394,6 @@ list_cmip6_experiments <- function(...) {
     }
   }
 
-  # Year and month validation
   if (temporal_resolution == "fixed") {
     years <- NULL
     months_norm <- NULL
@@ -442,15 +416,9 @@ list_cmip6_experiments <- function(...) {
       )
     }
     years <- seq.int(start_year, end_year)
-    if (is.null(months)) months <- 1:12
-    months_int <- sort(unique(as.integer(months)))
-    if (length(months_int) == 0L || anyNA(months_int) || any(months_int < 1L | months_int > 12L)) {
-      stop("months must contain integers between 1 and 12.", call. = FALSE)
-    }
-    months_norm <- months_int
+    months_norm <- .clean_months(months)
   }
 
-  # Pressure level validation
   lvl_needed <- var_table$requires_level[match(variables, var_table$variable)]
   levels_norm <- NULL
   if (!is.null(levels)) {
@@ -518,10 +486,28 @@ list_cmip6_experiments <- function(...) {
   req
 }
 
+.julian_to_jdn <- function(y, m, d) {
+  a <- (14 - m) %/% 12
+  yy <- y + 4800 - a
+  d + (153 * (m + 12 * a - 3) + 2) %/% 5 + 365 * yy + yy %/% 4 - 32083
+}
+
+.jdn_to_julian <- function(jdn) {
+  c <- jdn + 32082
+  y <- (4 * c + 3) %/% 1461
+  e <- c - (1461 * y) %/% 4
+  m <- (5 * e + 2) %/% 153
+  list(year = y - 4800 + m %/% 10, month = m + 3 - 12 * (m %/% 10), day = e - (153 * m + 2) %/% 5 + 1)
+}
+
+.JDN_UNIX_EPOCH <- 2440588
+# 1582-10-15, the first Gregorian date of the standard calendar
+.JDN_GREGORIAN <- 2299161
+
 #' Parse CF-compliant NetCDF time values across CMIP6 calendars
 #'
-#' Handles standard/gregorian/proleptic_gregorian, 365_day/noleap,
-#' 366_day/all_leap, and 360_day calendars without external packages.
+#' Handles standard/gregorian (Julian before 1582-10-15), proleptic_gregorian,
+#' julian, 365_day/noleap, 366_day/all_leap, and 360_day calendars.
 #' @return data.frame with integer columns `year`, `month`, `day`, and character `date`.
 #' @noRd
 .parse_cf_time <- function(time_vals, time_units, calendar = "standard") {
@@ -531,7 +517,7 @@ list_cmip6_experiments <- function(...) {
   m <- regexec(
     "^\\s*(seconds?|minutes?|hours?|days?|months?)\\s+since\\s+(\\d{4})-(\\d{1,2})-(\\d{1,2})(?:[T\\s]+(\\d{1,2}):(\\d{1,2})(?::(\\d{1,2}(?:\\.\\d+)?))?)?",
     units_clean,
-    ignore.case = TRUE
+    ignore.case = TRUE, perl = TRUE
   )
   parts <- regmatches(units_clean, m)[[1]]
   if (length(parts) < 5L) {
@@ -562,7 +548,6 @@ list_cmip6_experiments <- function(...) {
     ))
   }
 
-  # Convert offset to fractional days from base date midnight
   base_frac_day <- (h0 * 3600 + min0 * 60 + s0) / 86400
   scale_to_days <- switch(unit_kind,
     day = 1,
@@ -590,16 +575,28 @@ list_cmip6_experiments <- function(...) {
     base_ord <- y0 * yr_len + cum_dpm[m0] + (d0 - 1L)
     ord <- base_ord + day_offsets
     yr <- floor(ord / yr_len)
-    doy <- ord - yr * yr_len # 0 .. yr_len - 1
+    doy <- ord - yr * yr_len
     mo <- findInterval(doy, cum_dpm[-length(cum_dpm)])
     dy <- doy - cum_dpm[mo] + 1
   } else {
-    # Standard / Gregorian / Proleptic Gregorian / Julian fallback
-    base_date <- as.Date(sprintf("%04d-%02d-%02d", y0, m0, d0))
-    dates <- base_date + day_offsets
-    yr <- as.integer(format(dates, "%Y"))
-    mo <- as.integer(format(dates, "%m"))
-    dy <- as.integer(format(dates, "%d"))
+    switch_jdn <- switch(cal,
+      standard = ,
+      gregorian = .JDN_GREGORIAN,
+      proleptic_gregorian = -Inf,
+      julian = Inf,
+      stop("Unsupported calendar in CMIP6 NetCDF file: ", calendar, call. = FALSE)
+    )
+    base_jdn <- .julian_to_jdn(y0, m0, d0)
+    if (base_jdn >= switch_jdn) {
+      base_jdn <- as.numeric(as.Date(sprintf("%04d-%02d-%02d", y0, m0, d0))) + .JDN_UNIX_EPOCH
+    }
+    jdn <- base_jdn + day_offsets
+    julian <- .jdn_to_julian(jdn)
+    greg <- as.POSIXlt(as.Date(jdn - .JDN_UNIX_EPOCH, origin = "1970-01-01"))
+    old <- jdn < switch_jdn
+    yr <- ifelse(old, julian$year, greg$year + 1900)
+    mo <- ifelse(old, julian$month, greg$mon + 1)
+    dy <- ifelse(old, julian$day, greg$mday)
   }
 
   data.frame(
@@ -618,19 +615,13 @@ list_cmip6_experiments <- function(...) {
     stop("Downloaded CMIP6 file not found: ", downloaded_file, call. = FALSE)
   }
 
-  # Detect ZIP by magic bytes PK\x03\x04 or extension
-  sig <- readBin(downloaded_file, what = "raw", n = 4L)
-  is_zip <- tolower(tools::file_ext(downloaded_file)) == "zip" ||
-    (length(sig) >= 2L && identical(sig[1:2], as.raw(c(0x50, 0x4b))))
-
-  if (!is_zip) {
+  if (!.is_zip(downloaded_file)) {
     return(downloaded_file)
   }
 
-  sub_dir <- tempfile("cmip6_unzip_", tmpdir = extract_dir)
-  dir.create(sub_dir, recursive = TRUE, showWarnings = FALSE)
-  utils::unzip(downloaded_file, exdir = sub_dir)
-  nc_files <- sort(list.files(sub_dir, pattern = "\\.nc4?$", full.names = TRUE, recursive = TRUE))
+  dir.create(extract_dir, recursive = TRUE, showWarnings = FALSE)
+  utils::unzip(downloaded_file, exdir = extract_dir)
+  nc_files <- sort(list.files(extract_dir, pattern = "\\.nc4?$", full.names = TRUE, recursive = TRUE))
   if (length(nc_files) == 0L) {
     stop("No NetCDF (.nc) files found inside the downloaded CMIP6 archive.", call. = FALSE)
   }
@@ -651,7 +642,6 @@ list_cmip6_experiments <- function(...) {
     nc <- ncdf4::nc_open(nc_path)
     on.exit(ncdf4::nc_close(nc), add = TRUE)
 
-    # Identify climate data variable (ignore bounds/coordinate auxiliary vars)
     all_vars <- names(nc$var)
     ignore_pattern <- "(_bnds|_bounds|^lat|^lon|^time|^plev|^lev|^height|^vertices|^type)"
     if (!is.na(short_name) && short_name %in% all_vars) {
@@ -690,7 +680,6 @@ list_cmip6_experiments <- function(...) {
     }
     lat_vals <- as.numeric(lat_vals)
     lon_vals <- as.numeric(lon_vals)
-    # Normalize 0..360 longitudes to -180..180
     lon_vals <- ifelse(lon_vals > 180, lon_vals - 360, lon_vals)
 
     raw_vals <- ncdf4::ncvar_get(nc, data_var, collapse_degen = FALSE)
@@ -699,7 +688,7 @@ list_cmip6_experiments <- function(...) {
     fill_att <- ncdf4::ncatt_get(nc, data_var, "_FillValue")
     fill_val <- if (isTRUE(fill_att$hasatt)) fill_att$value else NULL
 
-    # Build index grid matching exact dimension order of raw_vals
+    # index grid must follow the dimension order of raw_vals
     dim_lens <- dim(raw_vals)
     if (is.null(dim_lens)) dim_lens <- length(raw_vals)
     idx_list <- lapply(dim_lens, seq_len)
@@ -737,14 +726,12 @@ list_cmip6_experiments <- function(...) {
       }
     }
 
-    # Drop missing and fill values
     keep <- !is.na(grid$value)
     if (!is.null(fill_val) && is.numeric(fill_val) && is.finite(fill_val)) {
       keep <- keep & abs(grid$value - fill_val) > 1e-6
     }
     grid <- grid[keep, , drop = FALSE]
 
-    # Unit conversion
     if (isTRUE(convert_units) && nrow(grid) > 0L) {
       if (variable %in% .CMIP6_TEMP_VARS) {
         is_kelvin <- grepl("^k$|kelvin", trimws(raw_units), ignore.case = TRUE) ||
@@ -767,11 +754,15 @@ list_cmip6_experiments <- function(...) {
     keep_cols <- if (temporal_resolution == "fixed") {
       c("latitude", "longitude", "model", "experiment", "variable", "value")
     } else if (temporal_resolution == "daily") {
-      c("year", "month", "day", "date", "latitude", "longitude", "model", "experiment", "variable",
-        if (has_level) "level", "value")
+      c(
+        "year", "month", "day", "date", "latitude", "longitude", "model", "experiment", "variable",
+        if (has_level) "level", "value"
+      )
     } else {
-      c("year", "month", "latitude", "longitude", "model", "experiment", "variable",
-        if (has_level) "level", "value")
+      c(
+        "year", "month", "latitude", "longitude", "model", "experiment", "variable",
+        if (has_level) "level", "value"
+      )
     }
     grid[, keep_cols, drop = FALSE]
   })
@@ -786,53 +777,14 @@ list_cmip6_experiments <- function(...) {
   out
 }
 
-#' Download one CMIP6 (model, experiment, variable) request from Copernicus CDS
-#' @noRd
-.download_cmip6_single <- function(variable, experiment, model,
-                                   temporal_resolution, years, months,
-                                   levels, area, convert_units,
-                                   output_dir, use_cache,
-                                   timeout = 1800, retry_attempts = 3) {
-  cache_key <- .source_cache_key(list(
-    source = "cmip6",
-    variable = variable,
-    experiment = experiment,
-    model = model,
-    temporal_resolution = temporal_resolution,
-    years = years,
-    months = months,
-    levels = levels,
-    area = if (!is.null(area)) round(as.numeric(area), 3) else NULL,
-    convert_units = isTRUE(convert_units)
-  ))
-
-  if (isTRUE(use_cache)) {
-    cached <- check_cache(cache_key)
-    if (!is.null(cached)) {
-      message(sprintf("Loading CMIP6 %s (%s / %s) from cache.", variable, model, experiment))
-      return(readRDS(cached))
-    }
-  }
-
+.retrieve_cmip6 <- function(request, output_dir, timeout, retry_attempts) {
   .require_cds_credentials()
   ensure_output_dir(output_dir)
-
-  target_name <- sprintf("cmip6_%s_%s_%s.zip", model, experiment, variable)
-  request <- .build_cmip6_request(
-    variable = variable,
-    experiment = experiment,
-    model = model,
-    temporal_resolution = temporal_resolution,
-    years = years,
-    months = months,
-    levels = levels,
-    area = area,
-    target = target_name
-  )
+  request$target <- sprintf("cmip6_%s_%s_%s.zip", request$model, request$experiment, request$variable)
 
   message(sprintf(
     "Requesting CMIP6 %s | model: %s | experiment: %s (%s)...",
-    variable, model, experiment, temporal_resolution
+    request$variable, request$model, request$experiment, request$temporal_resolution
   ))
 
   downloaded_file <- NULL
@@ -847,29 +799,7 @@ list_cmip6_experiments <- function(...) {
       Sys.sleep(5)
     }
 
-    downloaded_file <- tryCatch(
-      {
-        result <- if (requireNamespace("R.utils", quietly = TRUE)) {
-          R.utils::withTimeout(
-            ecmwfr::wf_request(
-              request = request,
-              transfer = TRUE,
-              path = output_dir
-            ),
-            timeout = timeout,
-            onTimeout = "error"
-          )
-        } else {
-          ecmwfr::wf_request(
-            request = request,
-            transfer = TRUE,
-            path = output_dir
-          )
-        }
-        .cds_result_path(result)
-      },
-      error = function(e) e
-    )
+    downloaded_file <- tryCatch(.wf_fetch(request, output_dir, timeout), error = function(e) e)
 
     if (inherits(downloaded_file, "error")) {
       last_error <- downloaded_file
@@ -884,7 +814,7 @@ list_cmip6_experiments <- function(...) {
       } else if (grepl("rate.limit|429", last_error$message, ignore.case = TRUE)) {
         rate_limit_hits <- rate_limit_hits + 1L
         if (rate_limit_hits > max_rate_limit_hits) {
-          stop("CDS rate-limit retries exceeded. Try again later.", call. = FALSE)
+          .stop_cds_request_failed("CDS rate-limit retries exceeded. Try again later.")
         }
         wait_secs <- suppressWarnings(as.numeric(sub(".*wait (\\d+) seconds.*", "\\1", last_error$message)))
         if (is.na(wait_secs)) wait_secs <- 60
@@ -897,46 +827,52 @@ list_cmip6_experiments <- function(...) {
     failures <- failures + 1L
     if (failures > retry_attempts) {
       err_msg <- if (!is.null(last_error)) last_error$message else "unknown error"
-      stop(
-        sprintf(
-          "CMIP6 download failed for %s (%s / %s) after %d attempt(s): %s",
-          variable, model, experiment, failures, err_msg
-        ),
-        call. = FALSE
-      )
+      .stop_cds_request_failed(sprintf(
+        "CMIP6 download failed for %s (%s / %s) after %d attempt(s): %s",
+        request$variable, request$model, request$experiment, failures, err_msg
+      ))
     }
   }
 
-  nc_files <- .extract_cmip6_nc_files(downloaded_file, output_dir)
-  start_yr <- if (!is.null(years)) min(years) else NULL
-  end_yr <- if (!is.null(years)) max(years) else NULL
-  data <- .read_cmip6_nc(
-    nc_files = nc_files,
-    variable = variable,
-    model = model,
-    experiment = experiment,
-    temporal_resolution = temporal_resolution,
-    convert_units = convert_units,
-    start_year = start_yr,
-    end_year = end_yr,
-    months = months
-  )
+  downloaded_file
+}
 
-  if (isTRUE(use_cache)) {
-    rds_file <- tempfile(fileext = ".rds")
-    on.exit(unlink(rds_file), add = TRUE)
-    saveRDS(data, rds_file)
-    tryCatch(
-      save_to_cache(rds_file, cache_key),
-      error = function(e) warning("Cannot save CMIP6 data to cache: ", e$message, call. = FALSE)
-    )
+#' Download and read one CMIP6 request
+#' @noRd
+.download_cmip6_single <- function(request, key, years, months, convert_units,
+                                   output_dir, use_cache, timeout, retry_attempts) {
+  # .cds_prefetch() leaves the file here when the cache is off
+  prefetched <- file.path(output_dir, paste0(key, ".download"))
+  cached_file <- if (isTRUE(use_cache)) check_cache(key)
+  if (!is.null(cached_file)) {
+    message(sprintf("Loading CMIP6 %s (%s / %s) from cache.", request$variable, request$model, request$experiment))
+    downloaded_file <- cached_file
+  } else if (!isTRUE(use_cache) && .is_download(prefetched)) {
+    on.exit(unlink(prefetched), add = TRUE)
+    downloaded_file <- prefetched
+  } else {
+    downloaded_file <- .retrieve_cmip6(request, output_dir, timeout, retry_attempts)
+    if (isTRUE(use_cache)) downloaded_file <- .cache_download(downloaded_file, key) %||% downloaded_file
   }
 
-  data
+  extract_dir <- tempfile("cmip6_unzip_", tmpdir = output_dir)
+  on.exit(unlink(extract_dir, recursive = TRUE), add = TRUE)
+  .read_cmip6_nc(
+    nc_files = .extract_cmip6_nc_files(downloaded_file, extract_dir),
+    variable = request$variable,
+    model = request$model,
+    experiment = request$experiment,
+    temporal_resolution = request$temporal_resolution,
+    convert_units = convert_units,
+    start_year = if (!is.null(years)) min(years),
+    end_year = if (!is.null(years)) max(years),
+    months = months
+  )
 }
 
 .fetch_cmip6 <- function(parsed, temporal_resolution, area, convert_units,
-                         output_dir, use_cache, timeout, retry_attempts) {
+                         output_dir, use_cache, timeout, retry_attempts,
+                         accumulation = "total") {
   combos <- expand.grid(
     model = parsed$model,
     experiment = parsed$experiment,
@@ -944,25 +880,33 @@ list_cmip6_experiments <- function(...) {
     stringsAsFactors = FALSE
   )
 
-  frames <- lapply(seq_len(nrow(combos)), function(i) {
+  jobs <- lapply(seq_len(nrow(combos)), function(i) {
     v <- combos$variable[i]
-    lvls <- if (isTRUE(parsed$requires_level[[v]])) parsed$levels else NULL
-    .download_cmip6_single(
+    list(
       variable = v,
       experiment = combos$experiment[i],
       model = combos$model[i],
       temporal_resolution = temporal_resolution,
       years = parsed$years,
       months = parsed$months,
-      levels = lvls,
-      area = area,
-      convert_units = convert_units,
-      output_dir = output_dir,
-      use_cache = use_cache,
-      timeout = timeout,
-      retry_attempts = retry_attempts
+      levels = if (isTRUE(parsed$requires_level[[v]])) parsed$levels,
+      area = area
     )
   })
+  # the key Python builds
+  keys <- vapply(jobs, function(job) .source_cache_key(c(list(source = "cmip6"), job)), "")
+
+  requests <- lapply(jobs, function(job) do.call(.build_cmip6_request, job))
+  .cds_prefetch(requests, output_dir, use_cache, keys = keys)
+
+  frames <- Map(
+    .download_cmip6_single, requests, keys,
+    MoreArgs = list(
+      years = parsed$years, months = parsed$months, convert_units = convert_units,
+      output_dir = output_dir, use_cache = use_cache,
+      timeout = timeout, retry_attempts = retry_attempts
+    )
+  )
 
   has_any_level <- any(vapply(frames, function(f) "level" %in% names(f), logical(1)))
   if (has_any_level) {
@@ -977,12 +921,15 @@ list_cmip6_experiments <- function(...) {
     })
   }
 
-  out <- do.call(rbind, frames)
-  rownames(out) <- NULL
+  out <- as.data.frame(data.table::rbindlist(frames))
+  if (temporal_resolution == "monthly" && accumulation == "total" && isTRUE(convert_units)) {
+    # Gregorian month lengths for every calendar
+    acc <- out$variable %in% .CMIP6_FLUX_VARS
+    first <- as.Date(sprintf("%04d-%02d-01", as.integer(out$year[acc]), as.integer(out$month[acc])))
+    out$value[acc] <- out$value[acc] * lubridate::days_in_month(first)
+  }
   out
 }
-
-# ---- Exported user functions ----
 
 #' Download CMIP6 climate projections for a bounding box
 #'
@@ -1019,6 +966,10 @@ list_cmip6_experiments <- function(...) {
 #'   `requires_level` in [list_cmip6_variables()]).
 #' @param convert_units If `TRUE` (default), converts temperature from K to
 #'   degrees C and precipitation/water fluxes from kg m-2 s-1 to mm/day.
+#' @param accumulation With `temporal_resolution = "monthly"`, accumulated
+#'   fluxes (precipitation, evaporation, snowfall, runoff) are monthly totals
+#'   in mm (`"total"`, default) or mean daily amounts in mm/day
+#'   (`"daily_mean"`). Unconverted fluxes stay rates.
 #' @param output_dir Directory for temporary download files (default:
 #'   `tempdir()`).
 #' @param use_cache If `TRUE` (default), reuse cached downloads.
@@ -1044,6 +995,7 @@ cmip6_bbox <- function(variables, experiment, model,
                        months = 1:12,
                        levels = NULL,
                        convert_units = TRUE,
+                       accumulation = "total",
                        output_dir = tempdir(),
                        use_cache = TRUE,
                        timeout = 1800,
@@ -1051,7 +1003,7 @@ cmip6_bbox <- function(variables, experiment, model,
                        ...) {
   parsed <- .validate_cmip6_inputs(
     variables, experiment, model, start_year, end_year,
-    temporal_resolution, months, levels
+    temporal_resolution, months, levels, accumulation
   )
   if (!validate_bbox(north, south, east, west)) {
     stop("Invalid bounding box coordinates.", call. = FALSE)
@@ -1060,14 +1012,10 @@ cmip6_bbox <- function(variables, experiment, model,
   area <- c(north, west, south, east)
   data <- .fetch_cmip6(
     parsed, temporal_resolution, area, convert_units,
-    output_dir, use_cache, timeout, retry_attempts
+    output_dir, use_cache, timeout, retry_attempts, accumulation
   )
 
-  data <- data[
-    data$latitude >= south & data$latitude <= north &
-      data$longitude >= west & data$longitude <= east, ,
-    drop = FALSE
-  ]
+  data <- .filter_bbox(data, north, south, east, west)
   rownames(data) <- NULL
   data
 }
@@ -1100,6 +1048,7 @@ cmip6_geojson <- function(variables, experiment, model,
                           months = 1:12,
                           levels = NULL,
                           convert_units = TRUE,
+                          accumulation = "total",
                           output_dir = tempdir(),
                           use_cache = TRUE,
                           timeout = 1800,
@@ -1107,18 +1056,11 @@ cmip6_geojson <- function(variables, experiment, model,
                           ...) {
   parsed <- .validate_cmip6_inputs(
     variables, experiment, model, start_year, end_year,
-    temporal_resolution, months, levels
+    temporal_resolution, months, levels, accumulation
   )
-  if (!file.exists(geojson_file)) {
-    stop("GeoJSON file not found: ", geojson_file, call. = FALSE)
-  }
-
-  region_sf <- sf::st_read(geojson_file, quiet = TRUE)
-  if (!is.na(sf::st_crs(region_sf))) {
-    region_sf <- sf::st_transform(region_sf, 4326)
-  }
+  region_sf <- .read_region(geojson_file)
   bbox <- sf::st_bbox(region_sf)
-  # Pad the CDS request area by 1.5 degrees so coarse GCM boundary cells are kept
+  # keeps coarse GCM boundary cells
   area <- c(
     min(90, as.numeric(bbox[["ymax"]]) + 1.5),
     max(-180, as.numeric(bbox[["xmin"]]) - 1.5),
@@ -1128,11 +1070,11 @@ cmip6_geojson <- function(variables, experiment, model,
 
   data <- .fetch_cmip6(
     parsed, temporal_resolution, area, convert_units,
-    output_dir, use_cache, timeout, retry_attempts
+    output_dir, use_cache, timeout, retry_attempts, accumulation
   )
 
   if (nrow(data) > 0L) {
-    data <- filter_dataframe_by_geojson(data, geojson_file)
+    data <- filter_dataframe_by_geojson(data, region_sf)
   }
   rownames(data) <- NULL
   data
@@ -1167,6 +1109,7 @@ cmip6_point <- function(variables, experiment, model,
                         months = 1:12,
                         levels = NULL,
                         convert_units = TRUE,
+                        accumulation = "total",
                         output_dir = tempdir(),
                         use_cache = TRUE,
                         timeout = 1800,
@@ -1174,13 +1117,13 @@ cmip6_point <- function(variables, experiment, model,
                         ...) {
   parsed <- .validate_cmip6_inputs(
     variables, experiment, model, start_year, end_year,
-    temporal_resolution, months, levels
+    temporal_resolution, months, levels, accumulation
   )
   if (!validate_coordinates(latitude, longitude)) {
     stop("Invalid coordinates: latitude must be in [-90, 90] and longitude in [-180, 180].", call. = FALSE)
   }
 
-  # Pad by 3 degrees so even the coarsest (~2.8 deg) GCM contains >= 1 grid cell
+  # the coarsest GCM grid is ~2.8 degrees
   area <- c(
     min(90, latitude + 3),
     max(-180, longitude - 3),
@@ -1190,19 +1133,14 @@ cmip6_point <- function(variables, experiment, model,
 
   data <- .fetch_cmip6(
     parsed, temporal_resolution, area, convert_units,
-    output_dir, use_cache, timeout, retry_attempts
+    output_dir, use_cache, timeout, retry_attempts, accumulation
   )
   if (nrow(data) == 0L) {
     return(data)
   }
 
-  # Select nearest grid cell independently per model (each GCM has its own grid)
-  parts <- lapply(split(data, data$model), function(df_m) {
-    pts <- unique(df_m[, c("latitude", "longitude"), drop = FALSE])
-    dists <- .cmip6_haversine_km(latitude, longitude, pts$latitude, pts$longitude)
-    best <- pts[which.min(dists), , drop = FALSE]
-    df_m[df_m$latitude == best$latitude & df_m$longitude == best$longitude, , drop = FALSE]
-  })
+  # each GCM has its own grid
+  parts <- lapply(split(data, data$model), .nearest_by_km, latitude, longitude)
 
   out <- do.call(rbind, parts)
   rownames(out) <- NULL

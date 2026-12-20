@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import zipfile
 from pathlib import Path
 from typing import Any, List, Optional, Sequence
@@ -14,6 +15,7 @@ import numpy as np
 import pytest
 
 import varunayan
+from varunayan._geo_utils import NETCDF_LOCK
 from varunayan.cmip6 import (
     _build_cmip6_request,
     _parse_cf_time,
@@ -27,7 +29,7 @@ from varunayan.cmip6 import (
 )
 
 
-def _make_cmip6_zip(
+def _write_cmip6_zip(
     zip_path: str,
     var_name: str = "tas",
     units: str = "K",
@@ -80,6 +82,12 @@ def _make_cmip6_zip(
         zf.write(nc_path, arcname=f"{var_name}_test.nc")
     os.unlink(nc_path)
     return zip_path
+
+
+def _make_cmip6_zip(*args: Any, **kwargs: Any) -> None:
+    # fake downloads run in threads
+    with NETCDF_LOCK:
+        _write_cmip6_zip(*args, **kwargs)
 
 
 def test_cmip6_catalogs_and_exports() -> None:
@@ -282,6 +290,60 @@ def test_cf_calendar_parser() -> None:
     assert yr.tolist() == [2050, 2050, 2051]
     assert mo.tolist() == [1, 2, 1]
 
+    # expected dates from cftime; R has the same cases
+    for calendar, dates in {
+        "standard": ["1582-10-04", "1582-10-15", "1917-07-14"],
+        "julian": ["1582-10-04", "1582-10-05", "1917-07-01"],
+        "proleptic_gregorian": ["1582-10-16", "1582-10-17", "1917-07-16"],
+    }.items():
+        days = np.array([577736, 577737, 700000])
+        assert _parse_cf_time(days, "days since 0001-01-01", calendar)[3] == dates
+    assert _parse_cf_time(np.array([47.5]), "hours since 1850-01-01 00:30", "")[3] == [
+        "1850-01-03"
+    ]
+    with pytest.raises(ValueError, match="Unsupported CF time units"):
+        _parse_cf_time(np.array([1.0]), "fortnights since 1850-01-01")
+
+
+def test_requests_run_at_once_and_keep_their_order(tmp_path: Path) -> None:
+    # a sequential loop would time out here
+    barrier = threading.Barrier(3, timeout=10)
+    kelvin = {"ssp1_2_6": 280.15, "ssp2_4_5": 290.15, "ssp5_8_5": 300.15}
+
+    class FakeClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def retrieve(self, dataset: str, request: dict[str, Any], target: str) -> None:
+            barrier.wait()
+            _make_cmip6_zip(
+                target,
+                var_name="tas",
+                units="K",
+                fill_value=kelvin[request["experiment"]],
+            )
+
+    with (
+        patch("varunayan.cache.get_cache_dir", return_value=tmp_path),
+        patch("varunayan.cmip6.cdsapi.Client", FakeClient),
+    ):
+        df = cmip6_bbox(
+            "near_surface_air_temperature",
+            list(kelvin),
+            "cnrm_cm6_1",
+            2050,
+            2050,
+            north=25.0,
+            south=10.0,
+            east=80.0,
+            west=65.0,
+            months=[1, 2],
+        )
+    assert df["experiment"].unique().tolist() == list(kelvin)
+    means = df.groupby("experiment")["value"].mean()
+    np.testing.assert_allclose(means[list(kelvin)], [7, 17, 27], atol=1e-4)
+    assert not list(tmp_path.rglob("*.part"))
+
 
 def test_cmip6_bbox_wrapping_units_and_cache(tmp_path: Path) -> None:
     calls = 0
@@ -310,7 +372,7 @@ def test_cmip6_bbox_wrapping_units_and_cache(tmp_path: Path) -> None:
                 )
 
     with (
-        patch("varunayan.cmip6.get_cache_dir", return_value=tmp_path),
+        patch("varunayan.cache.get_cache_dir", return_value=tmp_path),
         patch("varunayan.cmip6.cdsapi.Client", FakeClient),
     ):
         df = cmip6_bbox(
@@ -332,11 +394,12 @@ def test_cmip6_bbox_wrapping_units_and_cache(tmp_path: Path) -> None:
         tas_vals = df.loc[
             df["variable"] == "near_surface_air_temperature", "value"
         ].to_numpy()
-        pr_vals = df.loc[df["variable"] == "precipitation", "value"].to_numpy()
+        pr = df[df["variable"] == "precipitation"]
         np.testing.assert_allclose(tas_vals, 27.0, atol=1e-6)
-        np.testing.assert_allclose(pr_vals, 8.64, atol=1e-6)
+        # 8.64 mm/day: monthly totals by default (31 days in Jan, 28 in Feb 2050).
+        days = pr["month"].map({1: 31, 2: 28}).to_numpy()
+        np.testing.assert_allclose(pr["value"].to_numpy(), 8.64 * days, atol=1e-6)
 
-        # Second call hits cache
         df2 = cmip6_bbox(
             variables=["near_surface_air_temperature", "precipitation"],
             experiment="ssp2_4_5",
@@ -349,9 +412,12 @@ def test_cmip6_bbox_wrapping_units_and_cache(tmp_path: Path) -> None:
             west=65.0,
             months=[1, 2],
             use_cache=True,
+            accumulation="daily_mean",
         )
         assert calls == 2
         assert len(df2) == len(df)
+        pr2 = df2.loc[df2["variable"] == "precipitation", "value"].to_numpy()
+        np.testing.assert_allclose(pr2, 8.64, atol=1e-6)
 
 
 def test_cmip6_point_pressure_level_and_fixed(tmp_path: Path) -> None:
@@ -385,7 +451,7 @@ def test_cmip6_point_pressure_level_and_fixed(tmp_path: Path) -> None:
                 )
 
     with (
-        patch("varunayan.cmip6.get_cache_dir", return_value=tmp_path),
+        patch("varunayan.cache.get_cache_dir", return_value=tmp_path),
         patch("varunayan.cmip6.cdsapi.Client", FakeClient),
     ):
         df_pl = cmip6_point(
@@ -466,7 +532,7 @@ def test_cmip6_geojson(tmp_path: Path) -> None:
             )
 
     with (
-        patch("varunayan.cmip6.get_cache_dir", return_value=tmp_path),
+        patch("varunayan.cache.get_cache_dir", return_value=tmp_path),
         patch("varunayan.cmip6.cdsapi.Client", FakeClient),
     ):
         df = cmip6_geojson(

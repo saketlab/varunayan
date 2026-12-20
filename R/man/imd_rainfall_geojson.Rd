@@ -16,7 +16,8 @@ imd_rainfall_geojson(
   frequency = "daily",
   save_raw = FALSE,
   output_dir = tempdir(),
-  use_cache = TRUE
+  use_cache = TRUE,
+  accumulation = "total"
 )
 }
 \arguments{
@@ -39,6 +40,8 @@ imd_rainfall_geojson(
 \item{output_dir}{Directory for the output files (default: tempdir()).}
 
 \item{use_cache}{If TRUE, use the cached data when it is available (default: TRUE).}
+
+\item{accumulation}{For weekly, monthly or yearly rainfall: \code{"total"} (default, the sum over each period) or \code{"daily_mean"} (the mean daily rainfall, mm/day).}
 }
 \value{
 A data.frame with columns \code{date}, \code{latitude}, \code{longitude} and \code{rainfall} (mm), restricted to the requested region and aggregated to \code{frequency}.

@@ -94,6 +94,10 @@ navbar:
         href: articles/heat-stress.html
       - text: The daily cycle (radial plots)
         href: articles/diurnal-cycle.html
+      - text: Vegetation from MODIS
+        href: articles/vegetation.html
+      - text: Climate projections
+        href: articles/climate-projections.html
       - text: Climate and public interest
         href: articles/public-interest.html
 
@@ -172,6 +176,12 @@ reference:
   - list_cru_ts_variables
   - ListCRUTSVariables
 
+- title: "MODIS vegetation index functions"
+  desc: "Fetch MODIS Terra and Aqua 250m 16-day NDVI, EVI, and NDBI from the Microsoft Planetary Computer"
+  contents:
+  - starts_with("modis_ndvi_")
+  - starts_with("MODISNDVI")
+
 - title: "IMD data functions"
   desc: "Download gridded climate data from Indian Meteorological Department"
   contents:
@@ -190,6 +200,7 @@ reference:
   - wbgt_liljegren
   - ndvi
   - ndbi
+  - evi
 
 - title: "Analysis"
   desc: "Summarize and compare the downloaded data. The Python package has the same functions."
@@ -218,11 +229,15 @@ reference:
   - describe_variables
   - list_available_variables
 
-- title: "Cache management"
-  desc: "Manage downloaded data cache"
+- title: "Cache and export"
+  desc: "Manage the download cache, which the Python package shares, and write Parquet"
   contents:
+  - get_cache_dir
+  - list_cache
+  - cache_stats
   - show_cache_info
   - clear_cache
+  - export_parquet
 
 - title: "All other functions"
   contents:

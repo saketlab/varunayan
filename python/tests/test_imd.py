@@ -108,6 +108,8 @@ def test_aggregate_monthly_rainfall_sums():
     result = aggregate_imd_by_frequency(data, "monthly")
     assert len(result) == 1
     assert abs(result["rainfall"].iloc[0] - 31.0) < 1e-10
+    daily = aggregate_imd_by_frequency(data, "monthly", accumulation="daily_mean")
+    assert abs(daily["rainfall"].iloc[0] - 1.0) < 1e-10
 
 
 def test_read_imd_temperature_synthetic():
@@ -134,3 +136,20 @@ def test_read_imd_temperature_synthetic():
         import os
 
         os.unlink(grd_file)
+
+
+def test_weekly_groups_iso_weeks_across_years():
+    # 2023-01-01 is a Sunday: it ends the week that began 2022-12-26
+    imd = pd.DataFrame(
+        {
+            "date": pd.to_datetime(
+                ["2022-12-26", "2023-01-01", "2023-01-02", "2023-12-31"]
+            ),
+            "latitude": 19.0,
+            "longitude": 73.0,
+            "rainfall": [1.0, 2.0, 4.0, 8.0],
+        }
+    )
+    out = aggregate_imd_by_frequency(imd, "weekly")
+    assert list(zip(out["year"], out["period"])) == [(2022, 52), (2023, 1), (2023, 52)]
+    assert list(out["rainfall"]) == [3.0, 4.0, 8.0]

@@ -25,3 +25,9 @@ The R package has the same functions with the same arguments.
 .. autofunction:: varunayan.aggregate_to_polygons
 
 .. autofunction:: varunayan.dewpoint_from_relative_humidity
+
+.. autofunction:: varunayan.ndvi
+
+.. autofunction:: varunayan.ndbi
+
+.. autofunction:: varunayan.evi

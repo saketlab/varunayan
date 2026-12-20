@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "varunayan"
 dynamic = ["version"]
-description = "Download ERA5, IMD, HadEX3 and CRU TS climate data for a bounding box, polygon or point, and compute heat stress indices"
+description = "Download ERA5, CMIP6, NEX-GDDP-CMIP6, IMD, HadEX3, CRU TS and MODIS data for a bounding box, polygon or point, and compute heat stress indices"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -17,7 +17,7 @@ maintainers = [
     { name = "Atharva Jagtap", email = "atharvajagtap1108@gmail.com" },
     { name = "Saket Choudhary", email = "saketc@iitb.ac.in" }
 ]
-keywords = ["climate", "era5", "imd", "hadex3", "cru-ts", "heat-stress", "geospatial", "netcdf"]
+keywords = ["climate", "era5", "cmip6", "nex-gddp", "imd", "hadex3", "cru-ts", "modis", "ndvi", "heat-stress", "geospatial", "netcdf"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
@@ -33,16 +33,17 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "cdsapi>=0.5.1",
-    "xarray>=0.20.0",
-    "netCDF4>=1.5.0",
-    "numpy>=1.20.0",
-    "pandas>=1.3.0",
-    "geopandas>=0.10.0",
-    "shapely>=1.8.0",
+    "cdsapi>=0.7.5",
+    "xarray>=2023.1.0",
+    "netCDF4>=1.6.5",
+    "numpy>=1.23.0",
+    "pandas>=2.0.0",
+    "geopandas>=1.0.0",
+    "shapely>=2.0.0",
     "python-dateutil>=2.8.0",
     "requests>=2.25.0",
-    "matplotlib>=3.3.0",
+    "urllib3>=1.26.0",
+    "matplotlib>=3.7.0",
     "tqdm>=4.60.0",
     "rich>=13.0.0",
 ]
@@ -51,15 +52,15 @@ dependencies = [
 dev = [
     "pytest>=6.0",
     "pytest-cov>=2.10",
-    "black>=22.0",
-    "isort>=5.10",
+    "ruff>=0.6",
     "mypy>=0.910",
-    "flake8>=4.0",
     "pre-commit>=2.15",
     "types-requests",
     "pandas-stubs",
     "statsmodels>=0.13",
+    "pyarrow>=14.0",
 ]
+parquet = ["pyarrow>=14.0"]
 docs = [
     # Core Sphinx dependencies
     "sphinx>=4.0",
@@ -147,9 +148,7 @@ test = [
 ]
 quality = [
     # Code quality and formatting
-    "black>=22.0",
-    "isort>=5.10",
-    "flake8>=4.0",
+    "ruff>=0.6",
     "mypy>=0.910",
     "pre-commit>=2.15",
     "bandit>=1.7.0",
@@ -196,29 +195,16 @@ exclude_lines = [
     "raise NotImplementedError",
 ]
 
-[tool.black]
+[tool.ruff]
 line-length = 88
-target-version = ["py310"]
-include = '\.pyi?$'
-extend-exclude = '''
-/(
-  # directories
-  \.eggs
-  | \.git
-  | \.hg
-  | \.mypy_cache
-  | \.tox
-  | \.venv
-  | build
-  | dist
-)/
-'''
+target-version = "py310"
 
-[tool.isort]
-profile = "black"
-multi_line_output = 3
-line_length = 88
-known_first_party = ["varunayan"]
+[tool.ruff.lint]
+# syntax errors and undefined names fail; imports are sorted
+select = ["E9", "F63", "F7", "F82", "I"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["varunayan"]
 
 [tool.mypy]
 python_version = "3.12"
@@ -243,7 +229,3 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = ["numpy", "numpy.*"]
 follow_imports = "skip"
-
-[tool.flake8]
-max-line-length = 120
-extend-ignore = ["E203", "W503", "E501"]

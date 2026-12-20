@@ -19,9 +19,9 @@ knitr::opts_chunk$set(
 )
 ```
 
-ERA5 and IMD give data on regular grids. A small district can contain no grid point. Then the aggregation to districts gives no value for that district.
+ERA5 and IMD data come on regular grids. Averaging a grid over districts gives no value to a small district that contains no grid point.
 
-This article compares two methods of `aggregate_to_polygons()`:
+`aggregate_to_polygons()` has two methods:
 
 - Point-in-polygon (`point_in_polygon`): the mean of all grid points inside each district.
 - Nearest centroid (`nearest_centroid`): the value of the grid point nearest to a point inside each district.
@@ -32,14 +32,14 @@ library(varunayan)
 
 ## District boundaries and climate data
 
-`load_india_boundaries("district")` gives the LGD district boundaries from [geo.bharatviz.org](https://geo.bharatviz.org). The function downloads the file one time and keeps it in a cache.
+`load_india_boundaries("district")` gives the LGD district boundaries from [geo.bharatviz.org](https://geo.bharatviz.org). It downloads the file once and caches it.
 
 ```{r boundaries}
 districts <- load_india_boundaries("district")
 head(sf::st_drop_geometry(districts))
 ```
 
-This article uses two datasets for January 2023. The IMD 1° grid gives the mean daily maximum temperature (column `temperature`, °C). The ERA5 0.25° grid gives the mean 2 m temperature (column `value`, °C). The ERA5 download needs a CDS API key (see the quickstart). This article uses a cached copy of the two datasets.
+We use two datasets for January 2023: the IMD 1° grid of mean daily maximum temperature (column `temperature`, °C) and the ERA5 0.25° grid of mean 2 m temperature (column `value`, °C). The ERA5 download needs a CDS API key (see the quickstart); the plots use cached copies.
 
 ```{r download, eval = FALSE}
 imd <- imd_temperature_bbox(
@@ -122,6 +122,6 @@ plot_scatter(sf::st_drop_geometry(both), "pip", "nearest",
 
 ## Results
 
-The 1° IMD grid is much coarser than the 0.25° ERA5 grid. Only 250 of the 783 districts (32 %) contain an IMD grid point. ERA5 grid points are in 751 districts (96 %).
+Only 250 of the 783 districts (32 %) contain a point of the 1° IMD grid, against 751 (96 %) for the 0.25° ERA5 grid.
 
-With the point-in-polygon method, 533 districts have no IMD value. The nearest-centroid method gives a value to all 783 districts. Where both methods give a value, they agree closely, because most of these districts contain only one IMD grid point. With `fill_empty = TRUE`, the point-in-polygon method uses the nearest grid point for a district that has no grid point.
+Point-in-polygon leaves 533 districts without an IMD value; nearest centroid gives all 783 a value. Where both give a value they agree, because most of those districts contain a single IMD grid point. With `fill_empty = TRUE`, point-in-polygon falls back to the nearest grid point for a district that has none.

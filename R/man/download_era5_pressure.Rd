@@ -13,8 +13,11 @@ download_era5_pressure(
   resolution = 0.25,
   frequency = "hourly",
   output_file,
+  timeout = 3600,
+  retry_attempts = 5,
   use_cache = TRUE,
-  verbose = FALSE
+  verbose = FALSE,
+  statistic = NULL
 )
 }
 \arguments{
@@ -34,12 +37,20 @@ download_era5_pressure(
 
 \item{output_file}{Character string path for output NetCDF file}
 
+\item{timeout}{Numeric value for request timeout in seconds (default: 3600)}
+
+\item{retry_attempts}{Integer number of retry attempts (default: 5)}
+
 \item{use_cache}{If TRUE, use cached data when it is available (default: TRUE)}
 
 \item{verbose}{Logical. If TRUE, print progress messages}
+
+\item{statistic}{ECMWF daily statistic (\code{"daily_mean"}, \code{"daily_sum"},
+\code{"daily_maximum"} or \code{"daily_minimum"}) to download in place of hourly
+data, or \code{NULL}}
 }
 \value{
-Character string path to downloaded file
+Paths to the NetCDF files: the cached file on a cache hit
 }
 \description{
 Download ERA5 pressure-level data with ecmwfr

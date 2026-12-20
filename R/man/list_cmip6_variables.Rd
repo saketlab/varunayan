@@ -18,7 +18,7 @@ A data.frame with columns: \code{variable}, \code{cmip6_name}, \code{description
 \code{era5_equivalent}.
 }
 \description{
-Returns all 51 variables available in the Copernicus CDS \code{projections-cmip6}
+Returns the variables in the Copernicus CDS \code{projections-cmip6}
 dataset together with standard CMIP6 short names, units, pressure-level
 requirements, and ERA5 equivalents.
 }

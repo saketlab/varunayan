@@ -24,8 +24,8 @@ sum_vars <- c(
   "str", "surface_net_thermal_radiation",
   "tsr", "top_net_solar_radiation",
   "ttr", "top_net_thermal_radiation",
-  "ssrd", "surface_solar_radiation_downward",
-  "strd", "surface_thermal_radiation_downward",
+  "ssrd", "surface_solar_radiation_downwards",
+  "strd", "surface_thermal_radiation_downwards",
   "tisr", "toa_incident_solar_radiation",
   "slhf", "surface_latent_heat_flux",
   "sshf", "surface_sensible_heat_flux",
@@ -41,10 +41,13 @@ sum_vars <- c(
   "bld", "boundary_layer_dissipation",
   "gwd", "gravity_wave_dissipation",
   "cdir", "clear_sky_direct_solar_radiation",
+  "clear_sky_direct_solar_radiation_at_surface",
   "uvb", "downward_uv_radiation",
+  "downward_uv_radiation_at_the_surface",
   "lgws", "eastward_gravity_wave_surface_stress",
   "lspf", "large_scale_precipitation_fraction",
   "mgws", "meridional_gravity_wave_surface_stress",
+  "northward_gravity_wave_surface_stress",
   "ssrc", "surface_net_solar_radiation_clear_sky",
   "strc", "surface_net_thermal_radiation_clear_sky",
   "ssrdc", "surface_solar_radiation_downward_clear_sky",
@@ -52,6 +55,7 @@ sum_vars <- c(
   "tsrc", "top_net_solar_radiation_clear_sky",
   "ttrc", "top_net_thermal_radiation_clear_sky",
   "fdir", "total_sky_direct_solar_radiation",
+  "total_sky_direct_solar_radiation_at_surface",
   "vimd", "vertically_integrated_moisture_divergence"
 )
 
@@ -65,7 +69,10 @@ max_vars <- c(
   "mx2t", "maximum_2m_temperature",
   "mxtpr", "maximum_total_precipitation_rate",
   "fg10", "10m_wind_gust",
-  "hmax", "maximum_individual_wave_height"
+  "hmax", "maximum_individual_wave_height",
+  "maximum_2m_temperature_since_previous_post_processing",
+  "maximum_total_precipitation_rate_since_previous_post_processing",
+  "10m_wind_gust_since_previous_post_processing"
 )
 
 #' Variables for minimum aggregation
@@ -76,7 +83,9 @@ max_vars <- c(
 #' head(min_vars)
 min_vars <- c(
   "mn2t", "minimum_2m_temperature",
-  "mntpr", "minimum_total_precipitation_rate"
+  "mntpr", "minimum_total_precipitation_rate",
+  "minimum_2m_temperature_since_previous_post_processing",
+  "minimum_total_precipitation_rate_since_previous_post_processing"
 )
 
 #' Rate variables to average
@@ -105,7 +114,7 @@ rate_vars <- c(
   "avg_pevr", "average_potential_evaporation_rate",
   "avg_rorwe", "average_runoff_rate",
   "avg_esrwe", "average_snow_evaporation_rate",
-  "avg_tsrwe", "average_snowfall_rate",
+  "avg_tsrwe",
   "avg_smr", "average_snowmelt_rate",
   "avg_ssurfror", "average_sub_surface_runoff_rate",
   "avg_sdirswrf", "average_surface_direct_shortwave_radiation_flux",
@@ -127,7 +136,48 @@ rate_vars <- c(
   "avg_tnlwrfcs", "average_top_net_long_wave_radiation_flux_clear_sky",
   "avg_tnswrf", "average_top_net_shortwave_radiation_flux",
   "avg_tnswrfcs", "average_top_net_shortwave_radiation_flux_clear_sky",
-  "avg_vimdf", "average_vertically_integrated_moisture_divergence"
+  "avg_vimdf", "average_vertically_integrated_moisture_divergence",
+  "avg_csfr", "avg_lssfr",
+  # the names CDS takes in a request
+  "mean_boundary_layer_dissipation",
+  "mean_convective_precipitation_rate",
+  "mean_convective_snowfall_rate",
+  "mean_eastward_gravity_wave_surface_stress",
+  "mean_eastward_turbulent_surface_stress",
+  "mean_evaporation_rate",
+  "mean_gravity_wave_dissipation",
+  "mean_large_scale_precipitation_fraction",
+  "mean_large_scale_precipitation_rate",
+  "mean_large_scale_snowfall_rate",
+  "mean_northward_gravity_wave_surface_stress",
+  "mean_northward_turbulent_surface_stress",
+  "mean_potential_evaporation_rate",
+  "mean_runoff_rate",
+  "mean_snow_evaporation_rate",
+  "mean_snowfall_rate",
+  "mean_snowmelt_rate",
+  "mean_sub_surface_runoff_rate",
+  "mean_surface_direct_short_wave_radiation_flux",
+  "mean_surface_direct_short_wave_radiation_flux_clear_sky",
+  "mean_surface_downward_long_wave_radiation_flux",
+  "mean_surface_downward_long_wave_radiation_flux_clear_sky",
+  "mean_surface_downward_short_wave_radiation_flux",
+  "mean_surface_downward_short_wave_radiation_flux_clear_sky",
+  "mean_surface_downward_uv_radiation_flux",
+  "mean_surface_latent_heat_flux",
+  "mean_surface_net_long_wave_radiation_flux",
+  "mean_surface_net_long_wave_radiation_flux_clear_sky",
+  "mean_surface_net_short_wave_radiation_flux",
+  "mean_surface_net_short_wave_radiation_flux_clear_sky",
+  "mean_surface_runoff_rate",
+  "mean_surface_sensible_heat_flux",
+  "mean_top_downward_short_wave_radiation_flux",
+  "mean_top_net_long_wave_radiation_flux",
+  "mean_top_net_long_wave_radiation_flux_clear_sky",
+  "mean_top_net_short_wave_radiation_flux",
+  "mean_top_net_short_wave_radiation_flux_clear_sky",
+  "mean_total_precipitation_rate",
+  "mean_vertically_integrated_moisture_divergence"
 )
 
 # Non-climate metadata variables that CDS can put in NetCDF files
@@ -154,11 +204,7 @@ exclude_cols <- c(
 #' @examples
 #' is_sum_var("total_precipitation")
 is_sum_var <- function(var_name) {
-  var_lower <- tolower(x = var_name)
-  any(vapply(sum_vars, function(sv) {
-    sv_lower <- tolower(x = sv)
-    sv_lower == var_lower || sv_lower %in% strsplit(x = var_lower, split = "_")[[1]]
-  }, logical(1)))
+  tolower(x = var_name) %in% tolower(x = sum_vars)
 }
 
 #' Find if a variable uses maximum aggregation
@@ -169,11 +215,7 @@ is_sum_var <- function(var_name) {
 #' @examples
 #' is_max_var("2m_temperature")
 is_max_var <- function(var_name) {
-  var_lower <- tolower(x = var_name)
-  any(vapply(max_vars, function(mv) {
-    mv_lower <- tolower(x = mv)
-    mv_lower == var_lower || mv_lower %in% strsplit(x = var_lower, split = "_")[[1]]
-  }, logical(1)))
+  tolower(x = var_name) %in% tolower(x = max_vars)
 }
 
 #' Find if a variable uses minimum aggregation
@@ -184,11 +226,7 @@ is_max_var <- function(var_name) {
 #' @examples
 #' is_min_var("2m_temperature")
 is_min_var <- function(var_name) {
-  var_lower <- tolower(x = var_name)
-  any(vapply(min_vars, function(mv) {
-    mv_lower <- tolower(x = mv)
-    mv_lower == var_lower || mv_lower %in% strsplit(x = var_lower, split = "_")[[1]]
-  }, logical(1)))
+  tolower(x = var_name) %in% tolower(x = min_vars)
 }
 
 #' Find if a variable is a rate variable
@@ -199,11 +237,7 @@ is_min_var <- function(var_name) {
 #' @examples
 #' is_rate_var("2m_temperature")
 is_rate_var <- function(var_name) {
-  var_lower <- tolower(x = var_name)
-  any(vapply(rate_vars, function(rv) {
-    rv_lower <- tolower(x = rv)
-    rv_lower == var_lower || rv_lower %in% strsplit(x = var_lower, split = "_")[[1]]
-  }, logical(1)))
+  tolower(x = var_name) %in% tolower(x = rate_vars)
 }
 
 #' Sort variables by aggregation method
@@ -233,6 +267,19 @@ categorize_variables <- function(var_names) {
     rate = rate_cols,
     avg = avg_cols
   )
+}
+
+# instantaneous rates and maxima
+.INSTANTANEOUS <- c(
+  "hmax", "maximum_individual_wave_height",
+  "crr", "convective_rain_rate", "lsrr", "large_scale_rain_rate",
+  "csfr", "convective_snowfall_rate", "lssfr", "large_scale_snowfall_rate"
+)
+
+# whether a value at time t covers the hour before t, as Python's is_period_var()
+.is_period_var <- function(var_name) {
+  v <- tolower(var_name)
+  (v %in% tolower(c(sum_vars, max_vars, min_vars, rate_vars))) & !v %in% .INSTANTANEOUS
 }
 
 .aggregation_method <- function(var_name) {

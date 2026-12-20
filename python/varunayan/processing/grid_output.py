@@ -4,7 +4,12 @@ from typing import List
 
 import pandas as pd
 
-from .variable_lists import exclude_cols, get_aggregation_method, is_sum_var
+from .variable_lists import (
+    MONTHLY_MEANS_UNSUPPORTED,
+    exclude_cols,
+    get_aggregation_method,
+    is_sum_var,
+)
 
 TEMP_VARS = {
     "2m_temperature", "2m_dewpoint_temperature", "skin_temperature",
@@ -25,6 +30,23 @@ PRECIP_VARS = {
 
 _PERIODS = {"daily": "D", "weekly": "W-SUN", "monthly": "M", "yearly": "Y"}
 
+ACCUMULATIONS = ("total", "daily_mean")
+
+
+def check_accumulation(accumulation: str) -> str:
+    """Validate ``accumulation``: 'total' or 'daily_mean'.
+
+    Accumulated variables (precipitation, evaporation, runoff, radiation
+    totals) aggregated to a coarser frequency are returned as the total over
+    each period ('total') or as the mean daily amount ('daily_mean', for
+    example mm/day). Other variables are not affected.
+    """
+    if accumulation not in ACCUMULATIONS:
+        raise ValueError(
+            f"accumulation must be one of {ACCUMULATIONS}, got {accumulation!r}"
+        )
+    return accumulation
+
 
 def convert_era5_units(data: pd.DataFrame) -> pd.DataFrame:
     """Convert Kelvin to Celsius and metres to millimetres.
@@ -44,19 +66,30 @@ def convert_era5_units(data: pd.DataFrame) -> pd.DataFrame:
 
 
 def to_long_grid(
-    df: pd.DataFrame, frequency: str, convert_units: bool = True
+    df: pd.DataFrame,
+    frequency: str,
+    convert_units: bool = True,
+    accumulation: str = "total",
+    dropna: bool = False,
 ) -> pd.DataFrame:
     """Aggregate each grid cell in time and return the long output.
 
-    The monthly-means product gives the mean daily value of an accumulated
-    variable (for example precipitation). Such values are multiplied by the
-    number of days in the month, so that monthly and yearly data are totals.
+    Monthly and yearly rows are monthly means, except those of maximum and
+    minimum temperature, which are hourly. The monthly-means product gives the
+    mean daily value of an accumulated variable (for example precipitation), so
+    such values are multiplied by the number of days in the month: monthly and
+    yearly data are totals. A yearly mean weighs each month by its days.
 
     Args:
         df: Wide grid from the NetCDF files (``valid_time``, ``latitude``,
             ``longitude``, optional ``pressure_level``, one column per variable).
         frequency: ``hourly``, ``daily``, ``weekly``, ``monthly`` or ``yearly``.
         convert_units: Convert to Celsius and millimetres.
+        accumulation: ``total`` (sum over each period) or ``daily_mean``
+            (that total divided by the number of days with data) for
+            accumulated variables.
+        dropna: Drop missing values first, as R's NetCDF reader does. Chunks
+            of different variables leave gaps in the wide grid.
 
     Returns:
         Long DataFrame sorted by time, latitude, longitude and variable.
@@ -74,10 +107,23 @@ def to_long_grid(
     )
     long["valid_time"] = pd.to_datetime(long["valid_time"])
     long["value"] = long["value"].astype("float64")
+    if dropna:
+        long = long[long["value"].notna()].reset_index(drop=True)
 
+    check_accumulation(accumulation)
+    daily_mean = accumulation == "daily_mean"
+    sums = long["variable"].isin([c for c in var_cols if is_sum_var(c)])
+    # _days: days a row covers, the weight of a mean and the divisor of daily_mean
     if frequency in ("monthly", "yearly"):
-        sums = long["variable"].map(is_sum_var).astype(bool)
-        long.loc[sums, "value"] *= long.loc[sums, "valid_time"].dt.days_in_month
+        means = ~long["variable"].isin(MONTHLY_MEANS_UNSUPPORTED)
+        days = long["valid_time"].dt.days_in_month.astype("float64")
+        # a monthly mean of an accumulated variable is a mean daily amount
+        long.loc[sums & means, "value"] *= days[sums & means]
+        long["_days"] = days.where(means & long["value"].notna())
+    elif frequency != "hourly" and daily_mean:
+        day = long.loc[sums, "valid_time"].dt.normalize()
+        per_day = long[sums].groupby(keys[1:] + ["variable", day])["value"]
+        long.loc[sums, "_days"] = 1.0 / per_day.transform("size")
 
     if frequency != "hourly":
         if frequency not in _PERIODS:
@@ -89,10 +135,23 @@ def to_long_grid(
         parts: List[pd.DataFrame] = []
         for variable, part in long.groupby("variable", sort=False):
             how = get_aggregation_method(str(variable))
-            grouped = part.groupby(group, as_index=False)[["value"]]
+            # months weigh by their days in a year
+            weigh = how == "mean" and frequency == "yearly"
+            if weigh:
+                part = part.assign(value=part["value"] * part["_days"])
+            divide = weigh or (how == "sum" and daily_mean)
+            cols = ["value", "_days"] if divide else ["value"]
+            grouped = part.groupby(group, as_index=False)[cols]
             # min_count=1: an all-missing group stays missing (as in R), not 0.
-            parts.append(grouped.sum(min_count=1) if how == "sum" else grouped.agg(how))
-        long = pd.concat(parts, ignore_index=True)
+            agg = (
+                grouped.sum(min_count=1) if divide or how == "sum" else grouped.agg(how)
+            )
+            if divide:
+                agg["value"] /= agg.pop("_days")
+            parts.append(agg)
+        if parts:
+            long = pd.concat(parts, ignore_index=True)
+    long = long.drop(columns="_days", errors="ignore")
 
     long = long.rename(columns={"valid_time": "datetime"})
     if frequency in ("monthly", "yearly"):

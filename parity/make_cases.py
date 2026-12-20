@@ -409,20 +409,29 @@ TEMP = {"t2m", "mx2t", "mn2t", "t"}
 
 
 def era5_oracle(
-    rows_in: List[Dict[str, Any]], frequency: str, convert: bool
+    rows_in: List[Dict[str, Any]],
+    frequency: str,
+    convert: bool,
+    accumulation: str = "total",
 ) -> Dict[str, list]:
     has_level = "pressure_level" in rows_in[0]
     keys = ["latitude", "longitude"] + (["pressure_level"] if has_level else [])
     groups: Dict[tuple, List[float]] = {}
+    # monthly rows are monthly means: each weighs its month's days in a yearly mean
+    weights: Dict[tuple, List[int]] = {}
+    # daily_mean divisor: month lengths for monthly means, else distinct days
+    days: Dict[tuple, Any] = {}
     for r in rows_in:
         t = _dt.datetime.fromisoformat(r["datetime"])
         v = r["value"]
+        month_days = calendar.monthrange(t.year, t.month)[1]
         if (
             frequency in ("monthly", "yearly")
             and METHOD[r["variable"]] == "sum"
             and v is not None
         ):
-            v = v * calendar.monthrange(t.year, t.month)[1]
+            v = v * month_days
+        day = (t.year, t.month, t.day)
         if frequency == "daily":
             t = _dt.datetime(t.year, t.month, t.day)
         elif frequency == "weekly":
@@ -434,6 +443,11 @@ def era5_oracle(
             t = _dt.datetime(t.year, 1, 1)
         k = (t,) + tuple(r[c] for c in keys) + (r["variable"],)
         groups.setdefault(k, []).append(v)
+        weights.setdefault(k, []).append(month_days)
+        if frequency in ("monthly", "yearly"):
+            days[k] = days.get(k, 0) + (month_days if v is not None else 0)
+        else:
+            days.setdefault(k, set()).add(day)
     out: Dict[str, list] = {c: [] for c in ["datetime"] + keys + ["variable", "value"]}
     if frequency in ("monthly", "yearly"):
         out["year"] = []
@@ -447,10 +461,16 @@ def era5_oracle(
             val = float("nan")
         elif how == "sum":
             val = sum(vals)
+            if accumulation == "daily_mean":
+                n = days[k]
+                val = val / (n if isinstance(n, int) else len(n))
         elif how == "max":
             val = max(vals)
         elif how == "min":
             val = min(vals)
+        elif frequency == "yearly":
+            pairs = [(v, w) for v, w in zip(groups[k], weights[k]) if v is not None]
+            val = sum(v * w for v, w in pairs) / sum(w for _, w in pairs)
         else:
             val = mean(vals)
         if convert and var in TEMP:
@@ -506,14 +526,22 @@ def era5_input(
 
 
 def add_era5(
-    name: str, rows_in: List[Dict[str, Any]], frequency: str, convert: bool = True
+    name: str,
+    rows_in: List[Dict[str, Any]],
+    frequency: str,
+    convert: bool = True,
+    accumulation: str = "total",
 ) -> None:
     data = {c: [r[c] for r in rows_in] for c in rows_in[0]}
     add(
         name,
         "era5_grid_output",
-        {"frequency": frequency, "convert_units": convert},
-        era5_oracle(rows_in, frequency, convert),
+        {
+            "frequency": frequency,
+            "convert_units": convert,
+            "accumulation": accumulation,
+        },
+        era5_oracle(rows_in, frequency, convert, accumulation),
         data,
     )
 
@@ -539,11 +567,12 @@ add_era5(
     era5_input(hours(_dt.datetime(2024, 5, 1), 12, 6), allv, cells2),
     "daily",
 )
-add_era5(
-    "era5_daily_missing",
-    era5_input(hours(_dt.datetime(2024, 5, 1), 8, 6), allv, cells2, nan_frac=0.4),
-    "daily",
+daily_missing = era5_input(
+    hours(_dt.datetime(2024, 5, 1), 8, 6), allv, cells2, nan_frac=0.4
 )
+add_era5("era5_daily_missing", daily_missing, "daily")
+# reuse inputs so the rng stream, and every later case, is unchanged
+add_era5("era5_daily_mean_daily_missing", daily_missing, "daily", True, "daily_mean")
 add_era5(
     "era5_daily_all_missing",
     [
@@ -554,28 +583,24 @@ add_era5(
     ],
     "daily",
 )
-add_era5(
-    "era5_weekly",
-    era5_input(hours(_dt.datetime(2025, 12, 27), 18, 24), allv, cells2[:1]),
-    "weekly",
-)
+weekly = era5_input(hours(_dt.datetime(2025, 12, 27), 18, 24), allv, cells2[:1])
+add_era5("era5_weekly", weekly, "weekly")
+add_era5("era5_daily_mean_weekly", weekly, "weekly", True, "daily_mean")
 months = lambda y0, m0, n: [
     _dt.datetime(y0 + (m0 - 1 + i) // 12, (m0 - 1 + i) % 12 + 1, 1) for i in range(n)
 ]  # noqa: E731
-add_era5(
-    "era5_monthly_leap_feb",
-    era5_input(months(2024, 1, 3), ["t2m", "tp"], cells2),
-    "monthly",
-)
+leap_feb = era5_input(months(2024, 1, 3), ["t2m", "tp"], cells2)
+add_era5("era5_monthly_leap_feb", leap_feb, "monthly")
+add_era5("era5_daily_mean_monthly_leap_feb", leap_feb, "monthly", True, "daily_mean")
 add_era5(
     "era5_monthly_no_units",
     era5_input(months(2023, 11, 4), ["t2m", "tp"], cells2),
     "monthly",
     False,
 )
-add_era5(
-    "era5_yearly", era5_input(months(2023, 1, 24), ["t2m", "tp"], cells2), "yearly"
-)
+yearly = era5_input(months(2023, 1, 24), ["t2m", "tp"], cells2)
+add_era5("era5_yearly", yearly, "yearly")
+add_era5("era5_daily_mean_yearly", yearly, "yearly", True, "daily_mean")
 add_era5(
     "era5_pressure_daily",
     era5_input(
@@ -584,10 +609,108 @@ add_era5(
     "daily",
 )
 
+# max and min temperature have no monthly means, so their monthly rows are hourly
+mixed = era5_input(months(2023, 12, 3), ["t2m", "tp"], cells2) + era5_input(
+    hours(_dt.datetime(2023, 12, 31), 10, 6), ["mx2t", "mn2t"], cells2
+)
+add_era5("era5_monthly_mixed_hourly_max", mixed, "monthly")
+add_era5("era5_yearly_mixed_hourly_max", mixed, "yearly", True, "daily_mean")
+
 # Heat stress: the R package (checked against published references) is the
 # oracle; see make_heat_oracle.R.
 for o in json.loads((HERE / "heat_oracle.json").read_text()):
     add(o["name"], o["function"], o["args"], o["expected"], tol=o["tol"])
+
+spec_nir = [0.45, 0.30, 0.05, 0.0, 0.60, 0.25]
+spec_red = [0.08, 0.25, 0.12, 0.0, 0.05, 0.25]
+spec_blue = [0.04, 0.10, 0.06, 0.0, 0.03, 0.08]
+spec_swir = [0.18, 0.30, 0.02, 0.0, 0.22, 0.40]
+
+add(
+    "ndvi_standard",
+    "ndvi",
+    {"nir": spec_nir, "red": spec_red},
+    [
+        float("nan") if (n + r) == 0.0 else (n - r) / (n + r)
+        for n, r in zip(spec_nir, spec_red)
+    ],
+)
+add(
+    "ndbi_standard",
+    "ndbi",
+    {"swir": spec_swir, "nir": spec_nir},
+    [
+        float("nan") if (s + n) == 0.0 else (s - n) / (s + n)
+        for s, n in zip(spec_swir, spec_nir)
+    ],
+)
+add(
+    "evi_default",
+    "evi",
+    {"nir": spec_nir, "red": spec_red, "blue": spec_blue},
+    [
+        (
+            float("nan")
+            if (n + 6.0 * r - 7.5 * b + 1.0) == 0.0
+            else 2.5 * (n - r) / (n + 6.0 * r - 7.5 * b + 1.0)
+        )
+        for n, r, b in zip(spec_nir, spec_red, spec_blue)
+    ],
+)
+add(
+    "evi_custom_and_zero_denom",
+    "evi",
+    {
+        "nir": [0.45, 0.0, 0.5],
+        "red": [0.08, 0.0, 0.1],
+        "blue": [0.04, 0.0, 0.28],
+        "g": 2.5,
+        "c1": 6.0,
+        "c2": 7.5,
+        "l": 0.0,
+    },
+    [
+        2.5 * (0.45 - 0.08) / (0.45 + 6.0 * 0.08 - 7.5 * 0.04 + 0.0),
+        float("nan"),
+        2.5 * (0.5 - 0.1) / (0.5 + 6.0 * 0.1 - 7.5 * 0.28 + 0.0),
+    ],
+)
+
+
+# a day of period-ending values runs 01:00 to 00:00; harnesses shift before aggregating
+def period_start(rows_in: List[Dict[str, Any]], first: str, last: str) -> list:
+    out = []
+    for r in rows_in:
+        t = _dt.datetime.fromisoformat(r["datetime"])
+        if r["variable"] in ("tp", "mx2t", "mn2t"):
+            t -= _dt.timedelta(hours=1)
+        if first <= t.strftime("%Y-%m-%d") <= last:
+            out.append(dict(r, datetime=t.strftime("%Y-%m-%d %H:%M:%S")))
+    return out
+
+
+shift_in = era5_input(hours(_dt.datetime(2024, 5, 1), 49), allv, cells2[:1])
+for name, frequency in (
+    ("era5_daily_shifted", "daily"),
+    ("era5_weekly_shifted", "weekly"),
+):
+    period = (
+        ["2024-05-01", "2024-05-01"]
+        if frequency == "daily"
+        else ["2024-05-01", "2024-05-02"]
+    )
+    add(
+        name,
+        "era5_grid_output",
+        {
+            "frequency": frequency,
+            "convert_units": True,
+            "accumulation": "total",
+            "period": period,
+        },
+        era5_oracle(period_start(shift_in, *period), frequency, True),
+        {c: [r[c] for r in shift_in] for c in shift_in[0]},
+    )
 
 (HERE / "cases.json").write_text(json.dumps(cases, indent=1) + "\n")
 print(f"wrote {len(cases)} cases")

@@ -3,10 +3,9 @@ import gzip
 import os
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
-
-import zipfile
 
 import pandas as pd
 import pytest
@@ -14,16 +13,18 @@ import requests
 
 from varunayan._geo_utils import download_and_decompress_gz
 from varunayan.cache import _load_cache_metadata, _save_cache_metadata
-from varunayan.config import CDSSetupError, ensure_cdsapi_config
+from varunayan.config import CDSSetupError, _create_config_file, ensure_cdsapi_config
+from varunayan.core import (
+    CDSAuthError,
+    CDSRequestFailed,
+    ProcessingParams,
+    download_with_retry,
+    era5ify_point,
+    process_time_chunks,
+)
 from varunayan.imd import download_imd_rainfall
 from varunayan.live_cli import _report_error
 from varunayan.processing import extract_download
-from varunayan.core import (
-    CDSAuthError,
-    ProcessingParams,
-    download_with_retry,
-    process_time_chunks,
-)
 
 
 def _params() -> ProcessingParams:
@@ -49,12 +50,13 @@ def test_import_needs_no_credentials(tmp_path: Path) -> None:
     assert not (tmp_path / ".cdsapirc").exists()
 
 
-def test_lost_chunk_is_named_in_a_warning() -> None:
+@patch("varunayan.core._chunk_size", return_value=14)
+def test_lost_chunk_is_named_in_a_warning(_chunk: MagicMock) -> None:
     params = _params()
     frames = [pd.DataFrame({"a": [1]}), RuntimeError("boom")]
     process = MagicMock(side_effect=frames)
     with pytest.warns(UserWarning, match="missing 1 of 2 chunks: 2020-01-15"):
-        result = process_time_chunks(params, MagicMock(), process)
+        result = process_time_chunks(params, process)
     assert len(result) == 1
     assert params.failed_chunks == ["2020-01-15 to 2020-01-28"]
 
@@ -68,10 +70,62 @@ def test_refused_credentials_stop_at_once() -> None:
     sleep.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        CDSSetupError("no credentials"),
+        Exception("Missing/incomplete configuration file: ~/.cdsapirc"),
+    ],
+)
+def test_missing_credentials_stop_at_once(error: Exception) -> None:
+    download = MagicMock(side_effect=error)
+    with pytest.raises(CDSAuthError):
+        download_with_retry(download, _params())
+    assert download.call_count == 1
+
+
+def test_point_request_without_credentials_stops_at_the_series_endpoint() -> None:
+    with (
+        patch("varunayan.core._era5_point_series", side_effect=CDSSetupError("no")),
+        patch("varunayan.core.process_time_chunks") as gridded,
+        pytest.raises(CDSAuthError),
+    ):
+        era5ify_point("r", ["2m_temperature"], "2023-07-10", "2023-07-10", 20, 77)
+    gridded.assert_not_called()
+
+
+def test_config_file_is_replaced_whole_and_only_on_a_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    _create_config_file("first-key")
+    with patch("varunayan.config.os.replace", side_effect=OSError("no")) as replace_:
+        _create_config_file("first-key")
+        replace_.assert_not_called()
+        with pytest.raises(RuntimeError):
+            _create_config_file("second-key")
+    assert [f.name for f in tmp_path.iterdir()] == [".cdsapirc"]
+    assert "first-key" in (tmp_path / ".cdsapirc").read_text()
+
+
+def test_only_a_cds_failure_falls_back_to_hourly_data() -> None:
+    params = _params()
+    params.frequency = "daily"
+    hourly = pd.DataFrame({"a": [1]})
+    process = MagicMock(side_effect=[CDSRequestFailed("down"), hourly])
+    assert process_time_chunks(params, process).equals(hourly)
+
+    process = MagicMock(side_effect=KeyError("valid_time"))
+    with pytest.raises(KeyError):
+        process_time_chunks(params, process)
+    assert process.call_count == 1
+
+
 def test_auth_failure_is_not_skipped_as_a_lost_chunk() -> None:
     process = MagicMock(side_effect=CDSAuthError("no"))
     with pytest.raises(CDSAuthError):
-        process_time_chunks(_params(), MagicMock(), process)
+        process_time_chunks(_params(), process)
     assert process.call_count == 1
 
 

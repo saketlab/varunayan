@@ -31,3 +31,21 @@ test_that(".parse_open_meteo keeps gaps as NA", {
 test_that("open_meteo_weather needs both dates or neither", {
   expect_error(open_meteo_weather(1, 2, start_date = "2024-01-01"), "both")
 })
+
+test_that("Open-Meteo history is cached only once it is a week old", {
+  withr::local_options(varunayan.cache_dir = withr::local_tempdir())
+  calls <- 0
+  local_mocked_bindings(.request_json = function(...) {
+    calls <<- calls + 1
+    list(hourly = list(time = list("2020-01-01T00:00", "2020-01-01T01:00"), temperature_2m = list(25.5, NULL)))
+  })
+  old <- open_meteo_weather(19, 73, "2020-01-01", "2020-01-01")
+  again <- open_meteo_weather(19, 73, "2020-01-01", "2020-01-01")
+  expect_equal(calls, 1)
+  expect_identical(again, old)
+  expect_true(is.na(again$temperature[2]))
+  today <- format(Sys.Date())
+  open_meteo_weather(19, 73, today, today)
+  open_meteo_weather(19, 73, today, today)
+  expect_equal(calls, 3)
+})

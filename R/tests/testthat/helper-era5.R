@@ -57,9 +57,10 @@ era5_make_nc <- function(path,
 
   nc <- ncdf4::nc_create(path, var_defs)
   on.exit(ncdf4::nc_close(nc), add = TRUE)
-  grid <- expand.grid(lon = lons, lat = lats, tidx = seq_along(times))
+  grid <- expand.grid(lon = lons, lat = lats, level = if (is.null(plevel)) 1L else seq_along(plevel), tidx = seq_along(times))
   for (v in names(vars)) {
-    vals <- vars[[v]](grid$lon, grid$lat, grid$tidx)
+    # each further level adds 1, so the first level keeps the plain values
+    vals <- vars[[v]](grid$lon, grid$lat, grid$tidx) + grid$level - 1
     ncdf4::ncvar_put(nc, v, vals)
   }
   if (metadata) ncdf4::ncvar_put(nc, "number", 0L)

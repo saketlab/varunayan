@@ -232,6 +232,14 @@ def filter_netcdf_by_shapefile(
     if matched.empty:
         raise ValueError("No points found inside any features in the GeoJSON.")
 
+    # only the rows and columns of the grid with matched points become a table
+    if lat_coord in ds.dims and lon_coord in ds.dims:
+        ds = ds.isel(
+            {
+                lat_coord: np.isin(lats, matched["latitude"].unique()),
+                lon_coord: np.isin(lons, matched["longitude"].unique()),
+            }
+        )
     df = ds.to_dataframe().reset_index()
     lat_col = "latitude" if "latitude" in df.columns else "lat"
     lon_col = "longitude" if "longitude" in df.columns else "lon"

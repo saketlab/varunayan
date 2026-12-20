@@ -75,14 +75,13 @@ near-surface air temperature (\code{tas}) and relative humidity (\code{hurs}), w
 optional shortwave solar load (\code{rsds}) for mean radiant temperature.
 }
 \details{
-Pass either a tidy data.frame previously returned by \code{\link[=nexgddp_bbox]{nexgddp_bbox()}},
+Pass either a tidy data.frame returned by \code{\link[=nexgddp_bbox]{nexgddp_bbox()}},
 \code{\link[=nexgddp_geojson]{nexgddp_geojson()}}, or \code{\link[=nexgddp_point]{nexgddp_point()}} via \code{data}, or provide
 \code{scenario}, \code{model}, \code{start_year}, \code{end_year}, and a region to fetch the
 required variables automatically.
 
-Note that daily-mean \code{tas} is paired with daily-mean \code{hurs} (pairing
-\code{tasmax} with 24-hour mean \code{hurs} would overstate afternoon peak wet-bulb
-temperature). Defaults to \code{version = "latest"} (\code{v2.0}) to avoid v1.0
+Pairs daily-mean \code{tas} with daily-mean \code{hurs}; \code{tasmax} with daily-mean
+\code{hurs} overstates the afternoon wet-bulb temperature. The v1.0 files have
 humidity artifacts.
 }
 \examples{

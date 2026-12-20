@@ -3,7 +3,7 @@
 [![R-CMD-check](https://github.com/saketlab/varunayan/actions/workflows/R-CMD-check.yaml/badge.svg)](https://github.com/saketlab/varunayan/actions/workflows/R-CMD-check.yaml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-`varunayan` is an R package. It downloads and processes ERA5 reanalysis data from the [Copernicus Climate Data Store](https://cds.climate.copernicus.eu/). It also downloads and processes IMD gridded climate data from the [India Meteorological Department](https://mausam.imd.gov.in/).
+`varunayan` is an R package. It downloads and processes ERA5 reanalysis data from the [Copernicus Climate Data Store](https://cds.climate.copernicus.eu/). It also downloads IMD gridded climate data from the [India Meteorological Department](https://mausam.imd.gov.in/), HadEX3 and CRU TS observations, CMIP6 and NEX-GDDP-CMIP6 climate projections, and MODIS vegetation indices.
 The package gives an easy R interface to get temperature, precipitation, and other climate variables for a region.
 You can specify the region with a bounding box, a GeoJSON polygon, or point coordinates.
 

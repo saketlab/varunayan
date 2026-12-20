@@ -48,49 +48,33 @@ process_netcdf_to_dataframe <- function(netcdf_file) {
     stop("Cannot find the latitude/longitude dimensions")
   }
 
-  lats <- ncdf4::ncvar_get(nc, lat_name)
-  lons <- ncdf4::ncvar_get(nc, lon_name)
-
-  times <- NULL
-  time_units <- NULL
-  if (!is.na(time_name)) {
-    times <- ncdf4::ncvar_get(nc, time_name)
-    time_units <- nc$dim[[time_name]]$units
-  }
-
   data_vars <- setdiff(names(nc$var), c(.NC_METADATA_VARS, lat_name, lon_name, time_name))
   if (length(data_vars) == 0) stop("Cannot find data variables in the NetCDF file")
 
-  # Use expand.grid (not CJ). expand.grid agrees with the column-major
-  # dimension order of ncvar_get.
-  if (!is.null(times)) {
-    grid_dt <- data.table::as.data.table(expand.grid(
-      longitude = lons,
-      latitude = lats,
-      time_idx = seq_along(times)
-    ))
-    grid_dt[, datetime := times[time_idx]]
-    grid_dt[, time_idx := NULL]
+  # expand.grid agrees with the column-major dimension order of ncvar_get
+  dims <- vapply(nc$var[[data_vars[1]]]$dim, `[[`, "", "name")
+  axes <- lapply(dims, function(d) if (identical(d, time_name)) seq_along(nc$dim[[d]]$vals) else nc$dim[[d]]$vals)
+  names(axes) <- dims
+  grid_dt <- data.table::as.data.table(expand.grid(axes, KEEP.OUT.ATTRS = FALSE))
+  data.table::setnames(grid_dt, c(lat_name, lon_name), c("latitude", "longitude"))
+  if (!is.na(time_name) && time_name %in% dims) {
+    times <- .parse_nc_time(nc$dim[[time_name]]$vals, nc$dim[[time_name]]$units)
+    data.table::set(grid_dt, j = "datetime", value = times[grid_dt[[time_name]]])
+    grid_dt[, (time_name) := NULL]
   } else {
-    grid_dt <- data.table::as.data.table(expand.grid(
-      longitude = lons, latitude = lats
-    ))
     grid_dt[, datetime := as.POSIXct("2023-01-01 12:00:00", tz = "UTC")]
   }
+  if ("level" %in% names(grid_dt)) data.table::setnames(grid_dt, "level", "pressure_level")
 
   for (var in data_vars) {
     var_data <- ncdf4::ncvar_get(nc, var)
+    if (length(var_data) != nrow(grid_dt)) stop("The variables of ", basename(netcdf_file), " have different dimensions")
     data.table::set(grid_dt, j = var, value = as.vector(var_data))
   }
 
-  if (!is.null(times) && is.numeric(grid_dt$datetime)) {
-    grid_dt[, datetime := .parse_nc_time(datetime, time_units)]
-  }
-
-  id_cols <- c("datetime", "latitude", "longitude")
   df <- data.table::melt(
     grid_dt,
-    id.vars = id_cols,
+    id.vars = setdiff(names(grid_dt), data_vars),
     measure.vars = data_vars,
     variable.name = "variable",
     value.name = "value",
@@ -218,13 +202,15 @@ process_netcdf_to_dataframe <- function(netcdf_file) {
     df$datetime <- .parse_nc_time(df$datetime)
   }
 
-  var_cols <- setdiff(x = names(x = df), y = c("longitude", "latitude", "datetime"))
+  if ("level" %in% names(df)) names(df)[names(df) == "level"] <- "pressure_level"
+  id_cols <- intersect(c("datetime", "latitude", "longitude", "pressure_level"), names(df))
+  var_cols <- setdiff(x = names(x = df), y = id_cols)
 
   if (length(x = var_cols) > 1) {
     DT <- data.table::as.data.table(df)
     df <- as.data.frame(data.table::melt(
       DT,
-      id.vars = c("datetime", "latitude", "longitude"),
+      id.vars = id_cols,
       measure.vars = var_cols,
       variable.name = "variable",
       value.name = "value",
@@ -244,37 +230,6 @@ process_netcdf_to_dataframe <- function(netcdf_file) {
   df
 }
 
-#' Filter NetCDF data by spatial boundaries (bounding box)
-#'
-#' @param netcdf_file Path to the NetCDF file, as a character string
-#' @param north Northern latitude boundary
-#' @param south Southern latitude boundary
-#' @param east Eastern longitude boundary
-#' @param west Western longitude boundary
-#' @return data.frame with spatially filtered data
-filter_netcdf_by_bbox <- function(netcdf_file, north, south, east, west) {
-  df <- process_netcdf_to_dataframe(netcdf_file)
-  filtered_df <- df[
-    df$latitude >= south & df$latitude <= north &
-      df$longitude >= west & df$longitude <= east,
-  ]
-  message(sprintf(fmt = "The spatial filter kept %s points in the bounding box", nrow(x = filtered_df)))
-  filtered_df
-}
-
-#' Filter NetCDF data by GeoJSON polygon
-#'
-#' @param netcdf_file Path to the NetCDF file, as a character string
-#' @param geojson_file Character string path to GeoJSON file
-#' @return data.frame with spatially filtered data
-filter_netcdf_by_geojson <- function(netcdf_file, geojson_file) {
-  if (!grepl(pattern = "^https?://", geojson_file) && !file.exists(geojson_file)) {
-    stop("Cannot find the GeoJSON file: ", geojson_file)
-  }
-  df <- process_netcdf_to_dataframe(netcdf_file)
-  filter_dataframe_by_geojson(df, geojson_file)
-}
-
 #' Filter data.frame by GeoJSON polygon
 #'
 #' This function does a test of only the unique (lat, lon) coordinates against
@@ -282,19 +237,23 @@ filter_netcdf_by_geojson <- function(netcdf_file, geojson_file) {
 #' keyed semi-join.
 #'
 #' @param df data.frame with latitude and longitude columns
-#' @param geojson_file Character string path to GeoJSON file
+#' @param geojson_file Character string path to GeoJSON file, or an sf object
+#'   already read from it
 #' @return data.frame with spatially filtered data
 filter_dataframe_by_geojson <- function(df, geojson_file) {
   start_time <- Sys.time()
   n_before <- nrow(x = df)
   message(sprintf(fmt = "The spatial filter starts (%s points)...", n_before))
 
-  if (!grepl(pattern = "^https?://", geojson_file) && !file.exists(geojson_file)) {
-    stop("Cannot find the GeoJSON file: ", geojson_file)
-  }
-
   step_start <- Sys.time()
-  geojson_sf <- st_read(geojson_file, quiet = TRUE)
+  geojson_sf <- if (inherits(geojson_file, "sf")) {
+    geojson_file
+  } else {
+    if (!grepl(pattern = "^https?://", geojson_file) && !file.exists(geojson_file)) {
+      stop("Cannot find the GeoJSON file: ", geojson_file)
+    }
+    st_read(geojson_file, quiet = TRUE)
+  }
   elapsed <- as.numeric(x = difftime(Sys.time(), step_start, units = "secs"))
   message(sprintf(fmt = "[TIMER] Load GeoJSON: %ss", round(elapsed, 3)))
 
@@ -381,32 +340,6 @@ filter_dataframe_by_geojson <- function(df, geojson_file) {
   filtered_df
 }
 
-#' Extract data for a specified point location (nearest neighbor)
-#'
-#' @param netcdf_file Path to the NetCDF file, as a character string
-#' @param target_lat Target latitude
-#' @param target_lon Target longitude
-#' @return data.frame with data for the nearest point
-extract_point_data <- function(netcdf_file, target_lat, target_lon) {
-  df <- process_netcdf_to_dataframe(netcdf_file)
-
-  distances <- sqrt((df$latitude - target_lat)^2 + (df$longitude - target_lon)^2)
-  nearest_idx <- which.min(x = distances)
-  nearest_distance <- min(distances)
-
-  nearest_coords <- df[nearest_idx, c("latitude", "longitude")]
-  point_data <- df %>%
-    filter(
-      latitude == nearest_coords$latitude[1],
-      longitude == nearest_coords$longitude[1]
-    )
-
-  message(sprintf(fmt = "Point extraction: nearest grid point at (%s, %s)", round(nearest_coords$latitude[1], 3), round(nearest_coords$longitude[1], 3)))
-  message(sprintf(fmt = "Distance from target: %s degrees", round(nearest_distance, 3)))
-
-  point_data
-}
-
 #' Aggregate data by temporal frequency
 #'
 #' @param data data.frame with datetime column
@@ -484,100 +417,22 @@ aggregate_by_frequency <- function(data, frequency, verbose = FALSE) {
   aggregated
 }
 
-#' Divide large date ranges into temporal chunks
-#'
-#' The default chunk size is `compute_optimal_chunk_size(frequency)`. This size
-#' changes with the CDS field limit (hourly: 24 fields/day, daily: 1/day,
-#' monthly: 12/year). Thus, each chunk fills one CDS job.
-#'
-#' @param start_date Start date
-#' @param end_date End date
-#' @param frequency Temporal frequency ("hourly", "daily", "monthly")
-#' @param n_variables Number of variables in the request (fields = vars x steps)
-#' @param max_days_per_chunk Maximum days per chunk. If NA (default), the function
-#'   calculates the value from frequency with `compute_optimal_chunk_size`.
-#' @return List of date pairs, with one pair for each chunk
-create_temporal_chunks <- function(start_date, end_date, frequency,
-                                   n_variables = 1L, max_days_per_chunk = NA) {
-  start_dt <- as.Date(x = start_date)
-  end_dt <- as.Date(x = end_date)
-  total_days <- as.numeric(x = end_dt - start_dt) + 1
-
-  is_monthly <- identical(x = frequency, y = "monthly")
-  span <- compute_optimal_chunk_size(n_variables, frequency) # years for monthly, days for other frequencies
-
-  if (is.na(x = max_days_per_chunk)) {
-    max_days_per_chunk <- if (is_monthly) {
-      span * 366L # Maximum days for the years. 366 is safe for leap years. Each chunk is one job.
-    } else {
-      span
-    }
-  }
-
-  if (total_days <= max_days_per_chunk) {
-    return(list(list(start = start_dt, end = end_dt)))
-  }
-
-  # The monthly-means product uses only whole months. Thus, divide the range
-  # at YEAR boundaries. A cut in the middle of a month can remove or duplicate
-  # the boundary month.
-  if (is_monthly) {
-    max_years <- max(span, 1L)
-    start_year <- as.integer(format(start_dt, "%Y"))
-    end_year <- as.integer(format(end_dt, "%Y"))
-    chunks <- list()
-    yr <- start_year
-    while (yr <= end_year) {
-      yr_end <- min(yr + max_years - 1L, end_year)
-      chunks[[length(x = chunks) + 1L]] <- list(
-        start = as.Date(sprintf("%d-01-01", yr)),
-        end   = as.Date(sprintf("%d-12-31", yr_end))
-      )
-      yr <- yr_end + 1L
-    }
-    message(sprintf(fmt = "The date range is large. The function will process the range in %s chunks.", length(x = chunks)))
-    return(chunks)
-  }
-
-  chunks <- list()
-  current_start <- start_dt
-
-  while (current_start <= end_dt) {
-    current_end <- min(current_start + max_days_per_chunk - 1, end_dt)
-    chunks[[length(x = chunks) + 1]] <- list(start = current_start, end = current_end)
-    current_start <- current_end + 1
-  }
-
-  message(sprintf(fmt = "The date range is large. The function will process the range in %s chunks.", length(x = chunks)))
-  chunks
-}
-
 #' Combine NetCDF files into one data.frame
 #'
-#' @param netcdf_files Character vector of NetCDF file paths
+#' @param netcdf_files Character vector of NetCDF file paths, or a list of
+#'   data.frames already read from them
 #' @param verbose Logical. If TRUE, the function prints progress messages
-#' @return data.frame with combined data from all files
+#' @return data.frame with combined data from all files, without duplicate rows
 combine_netcdf_files <- function(netcdf_files, verbose = FALSE) {
-  valid_files <- netcdf_files[file.exists(netcdf_files)]
-  if (length(x = valid_files) == 0) stop("Cannot find valid NetCDF files")
-
-  if (verbose) message(sprintf(fmt = "Combination of %s NetCDF files...", length(x = valid_files)))
-
-  all_data <- list()
-  for (i in seq_along(along.with = valid_files)) {
-    if (verbose) message(sprintf(fmt = "File %s/%s in process: %s", i, length(x = valid_files), basename(path = valid_files[i])))
-    all_data[[i]] <- process_netcdf_to_dataframe(valid_files[i])
+  if (is.character(netcdf_files)) {
+    netcdf_files <- netcdf_files[file.exists(netcdf_files)]
+    if (length(x = netcdf_files) == 0) stop("Cannot find valid NetCDF files")
+    if (verbose) message(sprintf(fmt = "Combination of %s NetCDF files...", length(x = netcdf_files)))
+    netcdf_files <- lapply(netcdf_files, process_netcdf_to_dataframe)
   }
-
-  combined_df <- do.call(rbind, all_data)
-
-  if (nrow(x = combined_df) > 0) {
-    combined_df <- combined_df[!duplicated(combined_df), ]
-    order_idx <- order(combined_df$datetime, combined_df$latitude, combined_df$longitude, combined_df$variable)
-    combined_df <- combined_df[order_idx, ]
-    rownames(combined_df) <- NULL
-  }
-
-  message(sprintf(fmt = "Combined data: %s total data points", nrow(x = combined_df)))
-  combined_df
+  combined <- unique(data.table::rbindlist(netcdf_files, use.names = TRUE, fill = TRUE))
+  keys <- intersect(c("datetime", "latitude", "longitude", "pressure_level", "variable"), names(combined))
+  if (length(keys)) data.table::setorderv(combined, keys)
+  message(sprintf(fmt = "Combined data: %s total data points", nrow(x = combined)))
+  as.data.frame(combined)
 }

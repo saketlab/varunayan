@@ -201,7 +201,8 @@ def anomaly(
     ref = data[value]
     if baseline is not None:
         ref = ref[data[year_col].between(*baseline)]
-    return data[value] - ref.mean()
+    departure: pd.Series = data[value] - ref.mean()
+    return departure
 
 
 def seasonal_cycle(data: pd.DataFrame, value: str, by: Columns = None) -> pd.DataFrame:

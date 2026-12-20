@@ -17,7 +17,7 @@ A data.frame with columns: \code{scenario}, \code{description}, \code{start_year
 \code{end_year}, and \code{cds_equivalent}.
 }
 \description{
-Returns the 5 scenarios (historical plus four Shared Socioeconomic Pathways)
+Returns the scenarios (historical and Shared Socioeconomic Pathways)
 hosted in the AWS Open Data NASA NEX-GDDP-CMIP6 archive along with valid
 year bounds.
 }

@@ -234,11 +234,12 @@ test_that(".fetch_hadex3 saves to (mocked) cache when enabled", {
   dir.create(out_dir)
   df <- suppressMessages(varunayan:::.fetch_hadex3("TXx", "annual", "61-90", TRUE, out_dir))
   expect_equal(nrow(df), 17L)
-  cached <- list.files(cache, full.names = TRUE)
-  expect_length(cached, 1L)
-  expect_equal(readRDS(cached), df)
-  # decompressed nc removed on exit
+  cached <- list.files(cache, recursive = TRUE, full.names = TRUE)
+  expect_equal(cached, file.path(cache, "hadex3", "HadEX3_TXx_1901-2018_ADW_61-90_1.25x1.875deg.nc"))
   expect_length(list.files(out_dir), 0L)
+  # second call reads the cached file
+  local_mocked_bindings(GET = function(...) stop("no network"), .package = "httr")
+  expect_equal(suppressMessages(varunayan:::.fetch_hadex3("TXx", "annual", "61-90", TRUE, out_dir)), df)
 })
 
 test_that("hadex3_bbox annual end-to-end", {

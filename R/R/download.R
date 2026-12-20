@@ -2,29 +2,31 @@
 
 .require_cds_credentials <- function() {
   if (!get_cds_credentials(silent = TRUE)) {
-    stop(
+    stop(errorCondition(paste0(
       "Cannot find the CDS credentials. Do one of these steps:\n",
       "  1. Create the ~/.cdsapirc file with your API key, or\n",
       "  2. Run setup_cds_credentials(key = 'your-api-key')\n\n",
-      "Get your API key from: ", .CDS_KEY_URL,
-      call. = FALSE
-    )
+      "Get your API key from: ", .CDS_KEY_URL
+    ), class = "cds_auth_error"))
   }
 }
 
 .stop_cds_auth_failed <- function() {
-  stop(
+  stop(errorCondition(paste0(
     "Authentication failed. Examine your CDS API credentials.\n",
     "Run setup_cds_credentials(key = 'your-api-key') with a correct key.\n",
-    "Get your API key from: ", .CDS_KEY_URL,
-    call. = FALSE
-  )
+    "Get your API key from: ", .CDS_KEY_URL
+  ), class = "cds_auth_error"))
 }
 
 # ERA5 data download functions that use ecmwfr
 
 .is_cds_auth_error <- function(message) {
   grepl("\\b401\\b|unauthori[sz]ed|authentication", message, ignore.case = TRUE, perl = TRUE)
+}
+
+.stop_cds_request_failed <- function(...) {
+  stop(errorCondition(paste0(...), class = "cds_request_failed"))
 }
 
 # wf_request() returns its request object on timeout
@@ -35,13 +37,16 @@
   stop("Timeout of the CDS request: the job did not finish in time.", call. = FALSE)
 }
 
+.is_size_error <- function(err_msg) {
+  grepl("cost limits|too large", err_msg, ignore.case = TRUE)
+}
+
 # If the error is related to size, signal the cds_request_too_large condition.
 # The function treats "Request has failed" as size-related only for ranges > 400 days.
 signal_if_too_large <- function(err_msg, start_date, end_date) {
-  is_size <- grepl("cost limits|too large|request is too large", err_msg, ignore.case = TRUE)
   range_days <- as.numeric(as.Date(end_date) - as.Date(start_date))
   is_generic <- grepl("Request has failed", err_msg) && range_days > 400
-  if (is_size || is_generic) {
+  if (.is_size_error(err_msg) || is_generic) {
     cond <- simpleCondition(
       message = paste0("The CDS request is too large: ", err_msg),
       call = sys.call(-2)
@@ -54,8 +59,16 @@ signal_if_too_large <- function(err_msg, start_date, end_date) {
 # Variables that the monthly-means product does not supply (they must use hourly reanalysis)
 .MONTHLY_MEANS_UNSUPPORTED <- c(
   "maximum_2m_temperature_since_previous_post_processing",
-  "minimum_2m_temperature_since_previous_post_processing"
+  "minimum_2m_temperature_since_previous_post_processing",
+  "maximum_total_precipitation_rate_since_previous_post_processing",
+  "minimum_total_precipitation_rate_since_previous_post_processing",
+  "10m_wind_gust_since_previous_post_processing",
+  "mx2t", "mn2t", "mxtpr", "mntpr", "fg10"
 )
+
+.monthly_means <- function(frequency, variables) {
+  frequency %in% c("monthly", "yearly") && !any(variables %in% .MONTHLY_MEANS_UNSUPPORTED)
+}
 
 #' Configure CDS credentials for ERA5 data access
 #'
@@ -110,6 +123,231 @@ setup_cds_credentials <- function(key = NULL) {
   invisible(TRUE)
 }
 
+# must match Python's era5_request(), which shares the cache key
+.era5_request <- function(variables, start_date, end_date, monthly_means, area = NULL,
+                          resolution = 0.25, pressure_levels = NULL, statistic = NULL) {
+  pressure <- length(pressure_levels) > 0
+  levels <- if (pressure) "pressure-levels" else "single-levels"
+  variable <- as.list(sort(variables, method = "radix"))
+  pressure_level <- if (pressure) as.list(as.character(sort(as.integer(pressure_levels))))
+  if (!is.null(statistic)) {
+    days <- seq(as.Date(start_date), as.Date(end_date), by = "day")
+    request <- list(
+      dataset_short_name = paste0("derived-era5-", levels, "-daily-statistics"),
+      product_type = "reanalysis", variable = variable, pressure_level = pressure_level,
+      year = format(days[1], "%Y"),
+      month = as.list(sort(unique(format(days, "%m")))),
+      day = as.list(sort(unique(format(days, "%d")))),
+      daily_statistic = statistic, time_zone = "utc+00:00", frequency = "1_hourly",
+      area = area
+    )
+    return(Filter(Negate(is.null), request))
+  }
+  request <- list(
+    dataset_short_name = paste0("reanalysis-era5-", levels, if (monthly_means) "-monthly-means"),
+    product_type = list(if (monthly_means) "monthly_averaged_reanalysis" else "reanalysis"),
+    variable = variable
+  )
+  request$pressure_level <- pressure_level
+  if (monthly_means) {
+    # CDS takes every year and month pair, so a chunk is whole years or months of one year
+    months <- seq(as.Date(format(as.Date(start_date), "%Y-%m-01")), as.Date(end_date), by = "month")
+    request$year <- as.list(unique(format(months, "%Y")))
+    request$month <- as.list(sort(unique(format(months, "%m"))))
+    request$time <- list("00:00")
+  } else {
+    request$date <- as.list(format(seq(as.Date(start_date), as.Date(end_date), by = "day")))
+    request$time <- as.list(sprintf("%02d:00", 0:23))
+  }
+  request$area <- area
+  request$grid <- list(resolution, resolution)
+  request$data_format <- "netcdf"
+  request$download_format <- "unarchived"
+  request
+}
+
+.era5_request_key <- function(request) {
+  .source_cache_key(c(list(source = "era5"), request[setdiff(names(request), "target")]))
+}
+
+# CDS refuses a request while the user has too many queued for the dataset
+.is_queue_full <- function(message) grepl("Maximum number queued requests", message, fixed = TRUE)
+
+.is_zip <- function(path) {
+  identical(readBin(path, "raw", 2L), charToRaw("PK"))
+}
+
+# a complete download starts with the ZIP, NetCDF3 or HDF5 signature
+.is_download <- function(path) {
+  if (!file.exists(path) || file.size(path) == 0) {
+    return(FALSE)
+  }
+  head <- readBin(path, "raw", 4L)
+  .is_zip(path) || identical(head[1:3], charToRaw("CDF")) || identical(head, as.raw(c(0x89, 0x48, 0x44, 0x46)))
+}
+
+# NULL if it cannot move the file; CDS can send a ZIP under the requested .nc name
+.cache_download <- function(path, key) {
+  source <- .cache_source(key)
+  # Python names every CMIP6 archive .zip
+  ext <- if (source == "cmip6" || .is_zip(path)) ".zip" else ".nc"
+  dest <- file.path(.source_cache_dir(source), paste0(key, ext))
+  if (.atomic_write(dest, function(tmp) suppressWarnings(file.rename(path, tmp)) || file.copy(path, tmp))) dest
+}
+
+.as_nc <- function(path, output_dir, remove = TRUE) {
+  if (.is_zip(path)) extract_zip_to_nc(path, output_dir, remove = remove) else path
+}
+
+# cached files are shared, so only files outside the cache are deleted
+.drop_downloads <- function(files) unlink(files[!.in_cache(files)])
+
+.in_cache <- function(paths) {
+  root <- normalizePath(get_cache_dir(create = FALSE), winslash = "/", mustWork = FALSE)
+  startsWith(normalizePath(paths, winslash = "/", mustWork = FALSE), paste0(root, "/"))
+}
+
+# without the cache, .cds_download() finds the files as <key>.download in output_dir
+.cds_prefetch <- function(requests, output_dir, use_cache = TRUE,
+                          keys = vapply(requests, .era5_request_key, "")) {
+  workers <- getOption("varunayan.cds_workers", 3L)
+  todo <- which(!duplicated(keys) & vapply(keys, function(k) !use_cache || is.null(check_cache(k)), NA))
+  if (length(todo) < 2 || workers < 2) {
+    return(invisible())
+  }
+  .require_cds_credentials()
+  ensure_output_dir(output_dir)
+  targets <- paste0(keys[todo], ".download")
+  batch <- lapply(seq_along(todo), function(j) utils::modifyList(requests[[todo[j]]], list(target = targets[j])))
+  message(sprintf("The package sends %d requests to CDS, %d at a time...", length(todo), workers))
+  tryCatch(
+    ecmwfr::wf_request_batch(batch, workers = workers, path = output_dir),
+    error = function(e) message("The parallel download stopped: ", conditionMessage(e))
+  )
+  if (use_cache) {
+    for (j in seq_along(todo)) {
+      f <- file.path(output_dir, targets[j])
+      if (.is_download(f)) .cache_download(f, keys[todo[j]])
+      unlink(f)
+    }
+  }
+  invisible()
+}
+
+.wf_fetch <- function(request, path, timeout) {
+  fetch <- function() wf_request(request = request, transfer = TRUE, path = path)
+  .cds_result_path(if (requireNamespace("R.utils", quietly = TRUE)) {
+    R.utils::withTimeout(fetch(), timeout = timeout, onTimeout = "error")
+  } else {
+    fetch()
+  })
+}
+
+# a size error is signalled at once, so the caller can split the request
+.cds_download <- function(request, output_file, use_cache = TRUE, timeout = 3600,
+                          retry_attempts = 5, start_date = NULL, end_date = NULL) {
+  output_dir <- dirname(path = output_file)
+  key <- .era5_request_key(request)
+  if (use_cache) {
+    cached_file <- check_cache(key)
+    if (!is.null(cached_file)) {
+      message(sprintf(fmt = "The package uses cached data: %s", basename(path = cached_file)))
+      return(.as_nc(cached_file, output_dir, remove = FALSE))
+    }
+  } else {
+    prefetched <- file.path(output_dir, paste0(key, ".download"))
+    if (.is_download(prefetched)) {
+      return(.as_nc(prefetched, output_dir))
+    }
+  }
+  request$target <- basename(path = output_file)
+
+  .require_cds_credentials()
+
+  message("The package sends the request to Copernicus CDS...")
+  message(sprintf(fmt = "Variables: %s", paste(unlist(request$variable), collapse = ", ")))
+  if (!is.null(request$pressure_level)) {
+    message(sprintf(fmt = "Pressure levels: %s hPa", paste(unlist(request$pressure_level), collapse = ", ")))
+  }
+  message(sprintf(fmt = "Date range: %s to %s", start_date, end_date))
+  if (!is.null(request$area)) {
+    a <- request$area
+    message(sprintf(fmt = "Area: N:%s, W:%s, S:%s, E:%s", a[1], a[2], a[3], a[4]))
+  }
+  message("Note: An ERA5 download can take several minutes. The time changes with the data size and the server load.")
+
+  downloaded_file <- NULL
+  last_error <- NULL
+  failures <- 0
+  rate_limit_hits <- 0
+  max_rate_limit_hits <- 20
+
+  repeat {
+    if (failures > 0) {
+      message(sprintf(fmt = "Retry attempt %s/%s", failures, retry_attempts))
+      Sys.sleep(5)
+    }
+
+    downloaded_file <- tryCatch(.wf_fetch(request, output_dir, timeout), error = function(e) e)
+    # wf_request() can return no path
+    if (!inherits(downloaded_file, "error")) break
+    last_error <- downloaded_file
+    downloaded_file <- NULL
+
+    if (.is_cds_auth_error(last_error$message)) {
+      .stop_cds_auth_failed()
+    } else if (.is_size_error(last_error$message)) {
+      signal_if_too_large(last_error$message, start_date, end_date)
+    } else if (.is_queue_full(last_error$message) && grepl("daily-statistics", request$dataset_short_name)) {
+      # the caller downloads hourly data in its place
+      .stop_cds_request_failed(last_error$message)
+    } else if (grepl(pattern = "rate.limit|429", last_error$message, ignore.case = TRUE)) {
+      rate_limit_hits <- rate_limit_hits + 1
+      if (rate_limit_hits > max_rate_limit_hits) {
+        .stop_cds_request_failed("The number of rate-limit retries is more than ", max_rate_limit_hits, ". Try again later.")
+      }
+      wait_secs <- as.numeric(sub(".*wait (\\d+) seconds.*", "\\1", last_error$message))
+      if (is.na(wait_secs)) wait_secs <- 60
+      warning(sprintf(
+        fmt = "CDS applied the rate limit (%d/%d). The package waits %s seconds...",
+        rate_limit_hits, max_rate_limit_hits, wait_secs
+      ), call. = FALSE)
+      Sys.sleep(wait_secs)
+      next # skip the 5s sleep at the top because we waited already
+    } else if (grepl(pattern = "timeout|time.*out", last_error$message, ignore.case = TRUE)) {
+      failures <- failures + 1
+      warning(sprintf(fmt = "Timeout on attempt %s. The package tries again...", failures), call. = FALSE)
+    } else if (grepl(pattern = "queue|busy|server", last_error$message, ignore.case = TRUE)) {
+      failures <- failures + 1
+      warning(sprintf(fmt = "The CDS server is busy on attempt %s. The package tries again...", failures), call. = FALSE)
+    } else {
+      failures <- failures + 1
+      warning(sprintf(fmt = "Download failed on attempt %s: %s", failures, last_error$message), call. = FALSE)
+    }
+
+    if (failures > retry_attempts) {
+      err_msg <- last_error$message
+
+      signal_if_too_large(err_msg, start_date, end_date)
+
+      .stop_cds_request_failed(
+        sprintf("Download failed after %d attempts: ", failures),
+        err_msg, "\n",
+        "Examine your internet connection and the CDS service status at: https://cds.climate.copernicus.eu/"
+      )
+    }
+  }
+
+  raw_file <- if (length(downloaded_file) && file.exists(downloaded_file)) {
+    downloaded_file
+  } else {
+    find_download(output_file, request$target)
+  }
+  cached_file <- if (use_cache) .cache_download(raw_file, key)
+  final_file <- if (is.null(cached_file)) .as_nc(raw_file, output_dir) else .as_nc(cached_file, output_dir, remove = FALSE)
+  message(sprintf(fmt = "Download completed: %s", paste(basename(final_file), collapse = ", ")))
+  final_file
+}
 
 #' Download ERA5 single-level data with ecmwfr
 #'
@@ -124,225 +362,19 @@ setup_cds_credentials <- function(key = NULL) {
 #' @param retry_attempts Integer number of retry attempts (default: 5)
 #' @param use_cache If TRUE, use cached data when it is available (default: TRUE)
 #' @param verbose Logical. If TRUE, print progress messages
-#' @return Character string path to downloaded file
+#' @param statistic ECMWF daily statistic (`"daily_mean"`, `"daily_sum"`,
+#'   `"daily_maximum"` or `"daily_minimum"`) to download in place of hourly
+#'   data, or `NULL`
+#' @return Paths to the NetCDF files: the cached file on a cache hit
 download_era5_single <- function(variables, start_date, end_date, area = NULL,
                                  resolution = 0.25, frequency = "hourly", output_file,
                                  timeout = 3600, retry_attempts = 5, use_cache = TRUE,
-                                 verbose = FALSE) {
-  # The monthly-means product is faster. It does not use per-day chunks.
-  # Yearly values also come from the monthly-means product, as in Python.
-  use_monthly_means <- (frequency %in% c("monthly", "yearly")) &&
-    !any(variables %in% .MONTHLY_MEANS_UNSUPPORTED)
-
-  if (use_cache) {
-    cache_key <- generate_cache_key(
-      source = "era5",
-      variables = variables,
-      start_date = start_date,
-      end_date = end_date,
-      area = area,
-      resolution = resolution,
-      dataset_type = if (use_monthly_means) "single_monthly_means" else "single",
-      frequency = frequency
-    )
-
-    cached_file <- check_cache(cache_key)
-    if (!is.null(cached_file)) {
-      message(sprintf(fmt = "The package uses cached data: %s", basename(path = cached_file)))
-      message(sprintf(fmt = "Cache location: %s", cached_file))
-      file.copy(cached_file, output_file, overwrite = TRUE)
-      return(output_file)
-    }
-  }
-
-  start_str <- format(as.Date(x = start_date), "%Y-%m-%d")
-  end_str <- format(as.Date(x = end_date), "%Y-%m-%d")
-
-  if (use_monthly_means) {
-    month_seq <- seq(from = as.Date(x = start_date), to = as.Date(x = end_date), by = "month")
-    years <- as.list(unique(format(month_seq, "%Y")))
-    months <- as.list(unique(format(month_seq, "%m")))
-
-    request <- list(
-      product_type = list("monthly_averaged_reanalysis"),
-      data_format = "netcdf",
-      download_format = "unarchived",
-      variable = as.list(variables),
-      year = years,
-      month = months,
-      time = list("00:00")
-    )
-  } else {
-    date_seq <- seq(from = as.Date(x = start_date), to = as.Date(x = end_date), by = "day")
-    date_strings <- format(date_seq, "%Y-%m-%d")
-
-    time_values <- switch(frequency,
-      "hourly" = sprintf(fmt = "%02d:00", 0:23),
-      "daily" = "12:00",
-      sprintf(fmt = "%02d:00", 0:23)
-    )
-
-    request <- list(
-      product_type = list("reanalysis"),
-      data_format = "netcdf",
-      download_format = "unarchived",
-      variable = as.list(variables),
-      date = as.list(date_strings),
-      time = as.list(time_values)
-    )
-  }
-
-  if (!is.null(area)) {
-    request$area <- area
-  }
-  request$grid <- list(resolution, resolution)
-
-  request$dataset_short_name <- if (use_monthly_means) {
-    "reanalysis-era5-single-levels-monthly-means"
-  } else {
-    "reanalysis-era5-single-levels"
-  }
-  request$target <- basename(path = output_file)
-
-  .require_cds_credentials()
-
-  message("The package sends the request to Copernicus CDS...")
-  message(sprintf(fmt = "Variables: %s", paste(variables, collapse = ", ")))
-  message(sprintf(fmt = "Date range: %s to %s", start_str, end_str))
-  if (!is.null(area)) {
-    message(sprintf(fmt = "Area: N:%s, W:%s, S:%s, E:%s", area[1], area[2], area[3], area[4]))
-  }
-
-  message("Note: An ERA5 download can take several minutes. The time changes with the data size and the server load.")
-  message(sprintf(fmt = "The request will stop after a timeout of %s seconds", timeout))
-
-  downloaded_file <- NULL
-  last_error <- NULL
-  failures <- 0
-  rate_limit_hits <- 0
-  max_rate_limit_hits <- 20
-  effective_retries <- if (use_monthly_means) 1L else retry_attempts
-
-  repeat {
-    if (failures > 0) {
-      message(sprintf(fmt = "Retry attempt %s/%s", failures, retry_attempts))
-      Sys.sleep(5)
-    }
-
-    downloaded_file <- tryCatch(
-      {
-        result <- if (requireNamespace("R.utils", quietly = TRUE)) {
-          R.utils::withTimeout(
-            wf_request(
-              request = request,
-              transfer = TRUE,
-              path = dirname(path = output_file)
-            ),
-            timeout = timeout,
-            onTimeout = "error"
-          )
-        } else {
-          wf_request(
-            request = request,
-            transfer = TRUE,
-            path = dirname(path = output_file)
-          )
-        }
-        .cds_result_path(result)
-      },
-      error = function(e) e
-    )
-    if (inherits(downloaded_file, "error")) {
-      last_error <- downloaded_file
-      downloaded_file <- NULL
-    }
-
-    if (!is.null(downloaded_file)) break
-
-    if (!is.null(last_error)) {
-      if (.is_cds_auth_error(last_error$message)) {
-        .stop_cds_auth_failed()
-      } else if (grepl(pattern = "rate.limit|429", last_error$message, ignore.case = TRUE)) {
-        rate_limit_hits <- rate_limit_hits + 1
-        if (rate_limit_hits > max_rate_limit_hits) {
-          stop("The number of rate-limit retries is more than ", max_rate_limit_hits, ". Try again later.")
-        }
-        wait_secs <- as.numeric(sub(".*wait (\\d+) seconds.*", "\\1", last_error$message))
-        if (is.na(wait_secs)) wait_secs <- 60
-        warning(sprintf(
-          fmt = "CDS applied the rate limit (%d/%d). The package waits %s seconds...",
-          rate_limit_hits, max_rate_limit_hits, wait_secs
-        ), call. = FALSE)
-        Sys.sleep(wait_secs)
-        next # skip the 5s sleep at the top because we waited already
-      } else if (grepl(pattern = "timeout|time.*out", last_error$message, ignore.case = TRUE)) {
-        failures <- failures + 1
-        warning(sprintf(fmt = "Timeout on attempt %s. The package tries again...", failures), call. = FALSE)
-      } else if (grepl(pattern = "queue|busy|server", last_error$message, ignore.case = TRUE)) {
-        failures <- failures + 1
-        warning(sprintf(fmt = "The CDS server is busy on attempt %s. The package tries again...", failures), call. = FALSE)
-      } else {
-        failures <- failures + 1
-        warning(sprintf(fmt = "Download failed on attempt %s: %s", failures, last_error$message), call. = FALSE)
-      }
-    } else {
-      failures <- failures + 1
-    }
-
-    if (failures > effective_retries) {
-      if (use_monthly_means && !is.null(last_error)) {
-        warning(
-          "The monthly-means request failed. These values are daily 12:00 UTC samples ",
-          "from the reanalysis dataset, not monthly means. They are not cached.",
-          call. = FALSE
-        )
-        use_monthly_means <- FALSE
-        use_cache <- FALSE
-
-        date_seq <- seq(from = as.Date(x = start_date), to = as.Date(x = end_date), by = "day")
-        request$product_type <- list("reanalysis")
-        request$date <- as.list(format(date_seq, "%Y-%m-%d"))
-        request$time <- list("12:00")
-        request$year <- NULL
-        request$month <- NULL
-        request$dataset_short_name <- "reanalysis-era5-single-levels"
-
-        failures <- 0
-        last_error <- NULL
-        effective_retries <- retry_attempts
-        next
-      }
-      err_msg <- if (!is.null(last_error)) last_error$message else "unknown error"
-
-      signal_if_too_large(err_msg, start_date, end_date)
-
-      stop(
-        sprintf("Download failed after %d attempts: ", failures),
-        err_msg, "\n",
-        "Examine your internet connection and the CDS service status at: https://cds.climate.copernicus.eu/"
-      )
-    }
-  }
-
-  if (!is.null(downloaded_file) && file.exists(downloaded_file)) {
-    final_file <- downloaded_file
-    if (file_ext(downloaded_file) == "zip") {
-      final_file <- extract_zip_to_nc(downloaded_file, dirname(path = output_file))
-    }
-  } else {
-    final_file <- find_and_extract_download(output_file, request$target)
-  }
-
-  message(sprintf(fmt = "Download completed: %s", final_file))
-
-  if (use_cache) {
-    tryCatch(
-      save_to_cache(final_file, cache_key),
-      error = function(e) warning(sprintf(fmt = "Cannot save to the cache: %s", e$message), call. = FALSE)
-    )
-  }
-
-  final_file
+                                 verbose = FALSE, statistic = NULL) {
+  request <- .era5_request(
+    variables, start_date, end_date, .monthly_means(frequency, variables), area, resolution,
+    statistic = statistic
+  )
+  .cds_download(request, output_file, use_cache, timeout, retry_attempts, start_date, end_date)
 }
 
 #' Download ERA5 pressure-level data with ecmwfr
@@ -355,256 +387,61 @@ download_era5_single <- function(variables, start_date, end_date, area = NULL,
 #' @param resolution Numeric value for grid resolution (default: 0.25 degrees)
 #' @param frequency Character string: "hourly", "daily", "monthly"
 #' @param output_file Character string path for output NetCDF file
+#' @param timeout Numeric value for request timeout in seconds (default: 3600)
+#' @param retry_attempts Integer number of retry attempts (default: 5)
 #' @param use_cache If TRUE, use cached data when it is available (default: TRUE)
 #' @param verbose Logical. If TRUE, print progress messages
-#' @return Character string path to downloaded file
+#' @param statistic ECMWF daily statistic (`"daily_mean"`, `"daily_sum"`,
+#'   `"daily_maximum"` or `"daily_minimum"`) to download in place of hourly
+#'   data, or `NULL`
+#' @return Paths to the NetCDF files: the cached file on a cache hit
 download_era5_pressure <- function(variables, pressure_levels, start_date, end_date,
                                    area = NULL, resolution = 0.25, frequency = "hourly",
-                                   output_file, use_cache = TRUE, verbose = FALSE) {
-  if (use_cache) {
-    cache_key <- generate_cache_key(
-      source = "era5",
-      variables = variables,
-      start_date = start_date,
-      end_date = end_date,
-      area = area,
-      resolution = resolution,
-      dataset_type = "pressure",
-      pressure_levels = pressure_levels,
-      frequency = frequency
-    )
-
-    cached_file <- check_cache(cache_key)
-    if (!is.null(cached_file)) {
-      message(sprintf(fmt = "The package uses cached data: %s", basename(path = cached_file)))
-      message(sprintf(fmt = "Cache location: %s", cached_file))
-      file.copy(cached_file, output_file, overwrite = TRUE)
-      return(output_file)
-    }
-  }
-
-  start_str <- format(as.Date(x = start_date), "%Y-%m-%d")
-  end_str <- format(as.Date(x = end_date), "%Y-%m-%d")
-
-  date_seq <- seq(from = as.Date(x = start_date), to = as.Date(x = end_date), by = "day")
-  date_strings <- format(date_seq, "%Y-%m-%d")
-
-  time_values <- switch(frequency,
-    "hourly" = sprintf(fmt = "%02d:00", 0:23),
-    "daily" = "12:00",
-    "monthly" = "12:00",
-    "yearly" = "12:00",
-    sprintf(fmt = "%02d:00", 0:23)
+                                   output_file, timeout = 3600, retry_attempts = 5,
+                                   use_cache = TRUE, verbose = FALSE, statistic = NULL) {
+  request <- .era5_request(
+    variables, start_date, end_date, .monthly_means(frequency, variables), area, resolution,
+    pressure_levels, statistic
   )
-
-  request <- list(
-    product_type = list("reanalysis"),
-    data_format = "netcdf",
-    download_format = "unarchived",
-    variable = as.list(variables),
-    pressure_level = as.list(pressure_levels),
-    date = as.list(date_strings),
-    time = as.list(time_values)
-  )
-
-  if (!is.null(area)) {
-    request$area <- area
-  }
-  request$grid <- list(resolution, resolution)
-
-  request$dataset_short_name <- "reanalysis-era5-pressure-levels"
-  request$target <- basename(path = output_file)
-
-  .require_cds_credentials()
-
-  message("The package sends the pressure-level request to Copernicus CDS...")
-  message(sprintf(fmt = "Variables: %s", paste(variables, collapse = ", ")))
-  message(sprintf(fmt = "Pressure levels: %s hPa", paste(pressure_levels, collapse = ", ")))
-  message(sprintf(fmt = "Date range: %s to %s", start_str, end_str))
-  if (!is.null(area)) {
-    message(sprintf(fmt = "Area: N:%s, W:%s, S:%s, E:%s", area[1], area[2], area[3], area[4]))
-  }
-
-  message("Note: An ERA5 download can take several minutes. The time changes with the data size and the server load.")
-
-  downloaded_file <- tryCatch(
-    {
-      .cds_result_path(wf_request(
-        request = request,
-        transfer = TRUE,
-        path = dirname(path = output_file)
-      ))
-    },
-    error = function(e) {
-      if (.is_cds_auth_error(e$message)) {
-        .stop_cds_auth_failed()
-      }
-
-      signal_if_too_large(e$message, start_date, end_date)
-
-      if (grepl(pattern = "timeout|time.*out", e$message, ignore.case = TRUE)) {
-        stop(
-          "Timeout of the request. This can occur with large data requests.\n",
-          "Decrease the date range or the area size. Or, try again later.\n",
-          "For large datasets, use smaller time chunks or a lower resolution."
-        )
-      } else if (grepl(pattern = "queue|busy|server", e$message, ignore.case = TRUE)) {
-        stop(
-          "The CDS server is busy. Try again later.\n",
-          "At peak times, the wait can be longer, or a timeout can occur."
-        )
-      } else {
-        stop(
-          "Download failed: ", e$message, "\n",
-          "Examine your internet connection and the CDS service status at: https://cds.climate.copernicus.eu/"
-        )
-      }
-    }
-  )
-
-  if (!is.null(downloaded_file) && file.exists(downloaded_file)) {
-    final_file <- downloaded_file
-    if (file_ext(downloaded_file) == "zip") {
-      final_file <- extract_zip_to_nc(downloaded_file, dirname(path = output_file))
-    }
-  } else {
-    final_file <- find_and_extract_download(output_file, request$target)
-  }
-
-  message(sprintf(fmt = "Pressure-level download completed: %s", final_file))
-
-  if (use_cache) {
-    tryCatch(
-      save_to_cache(final_file, cache_key),
-      error = function(e) warning(sprintf(fmt = "Cannot save to the cache: %s", e$message), call. = FALSE)
-    )
-  }
-
-  final_file
+  .cds_download(request, output_file, use_cache, timeout, retry_attempts, start_date, end_date)
 }
 
-extract_zip_to_nc <- function(zip_file, output_dir) {
+# CDS zips one file per variable type; unique names keep chunks from colliding
+extract_zip_to_nc <- function(zip_file, output_dir, remove = TRUE) {
   message(sprintf(fmt = "The package extracts the ZIP file: %s", basename(path = zip_file)))
 
-  temp_extract_dir <- file.path(output_dir, "extracted")
+  temp_extract_dir <- tempfile("extracted", tmpdir = output_dir)
   dir.create(temp_extract_dir, showWarnings = FALSE)
   on.exit(unlink(temp_extract_dir, recursive = TRUE), add = TRUE)
 
   unzip(zip_file, exdir = temp_extract_dir)
-
   nc_files <- list.files(temp_extract_dir, pattern = "\\.nc$", full.names = TRUE)
-
   if (length(x = nc_files) == 0) {
     stop("The ZIP archive does not contain NetCDF files: ", zip_file)
   }
 
-  if (length(x = nc_files) > 1) {
-    message(sprintf(fmt = "The package merges %d NetCDF files from the ZIP file", length(x = nc_files)))
-    final_file <- merge_nc_files(nc_files, output_dir)
-  } else {
-    final_file <- file.path(output_dir, basename(path = nc_files[1]))
-    file.copy(nc_files[1], final_file, overwrite = TRUE)
-  }
-
-  unlink(zip_file)
-
-  final_file
+  base <- file_path_sans_ext(basename(path = zip_file))
+  out <- vapply(nc_files, function(f) {
+    dest <- tempfile(base, tmpdir = output_dir, fileext = ".nc")
+    if (!suppressWarnings(file.rename(f, dest))) file.copy(f, dest)
+    dest
+  }, "", USE.NAMES = FALSE)
+  if (remove) unlink(zip_file)
+  out
 }
 
-merge_nc_files <- function(nc_files, output_dir) {
-  all_vars <- list()
-  shared_dims <- NULL
-
-  for (f in nc_files) {
-    nc <- ncdf4::nc_open(f)
-    tryCatch({
-      dim_names <- names(nc$dim)
-      climate_vars <- setdiff(names(nc$var), .NC_METADATA_VARS)
-
-      for (vname in climate_vars) {
-        vdata <- ncdf4::ncvar_get(nc, vname)
-        vunits <- tryCatch(ncdf4::ncatt_get(nc, vname, "units")$value, error = function(e) "")
-        all_vars[[vname]] <- list(data = vdata, units = vunits, dims = nc$var[[vname]]$dim)
-      }
-
-      if (is.null(shared_dims)) {
-        shared_dims <- list()
-        for (dname in dim_names) {
-          d <- nc$dim[[dname]]
-          shared_dims[[dname]] <- list(vals = d$vals, units = d$units, unlim = d$unlim)
-        }
-      }
-    }, finally = {
-      ncdf4::nc_close(nc)
-    })
-  }
-
-  if (length(all_vars) == 0) stop("The NetCDF files do not contain climate variables")
-
-  merged_file <- file.path(output_dir, paste0("merged_", basename(nc_files[1])))
-
-  nc_dims <- list()
-  for (dname in names(shared_dims)) {
-    d <- shared_dims[[dname]]
-    nc_dims[[dname]] <- ncdf4::ncdim_def(dname, d$units, d$vals, unlim = d$unlim)
-  }
-
-  nc_var_defs <- list()
-  for (vname in names(all_vars)) {
-    v <- all_vars[[vname]]
-    var_dims <- list()
-    for (vd in v$dims) {
-      if (vd$name %in% names(nc_dims)) {
-        var_dims <- c(var_dims, list(nc_dims[[vd$name]]))
-      }
-    }
-    nc_var_defs[[vname]] <- ncdf4::ncvar_def(vname, v$units, var_dims, missval = NA)
-  }
-
-  nc_out <- ncdf4::nc_create(merged_file, nc_var_defs)
-  tryCatch({
-    for (vname in names(all_vars)) {
-      ncdf4::ncvar_put(nc_out, vname, all_vars[[vname]]$data)
-    }
-  }, error = function(e) {
-    unlink(merged_file)
-    stop(e)
-  }, finally = {
-    ncdf4::nc_close(nc_out)
-  })
-
-  message(sprintf(fmt = "Merged %d variables into: %s", length(all_vars), basename(merged_file)))
-  merged_file
-}
-
-find_and_extract_download <- function(output_file, target) {
-  base_name <- file_path_sans_ext(basename(path = output_file))
+find_download <- function(output_file, target) {
   base_dir <- dirname(path = output_file)
-
   possible_files <- c(
     output_file,
-    file.path(base_dir, paste0(base_name, ".zip")),
+    file.path(base_dir, paste0(file_path_sans_ext(basename(path = output_file)), ".zip")),
     file.path(base_dir, target)
   )
-
-  actual_file <- NULL
-  for (pf in possible_files) {
-    if (file.exists(pf)) {
-      actual_file <- pf
-      break
-    }
-  }
-
-  if (is.null(actual_file)) {
+  found <- possible_files[file.exists(possible_files)]
+  if (length(found) == 0) {
     stop("Cannot find the downloaded file. The package looked for these files: ", paste(possible_files, collapse = ", "))
   }
-
-  final_file <- actual_file
-  if (file_ext(actual_file) == "zip") {
-    final_file <- extract_zip_to_nc(actual_file, base_dir)
-  }
-
-  final_file
+  found[1]
 }
 
 .varunayan_cache <- new.env(parent = emptyenv())

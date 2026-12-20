@@ -4,15 +4,18 @@
 \alias{aggregate_imd_by_frequency}
 \title{Aggregate IMD data by temporal frequency}
 \usage{
-aggregate_imd_by_frequency(data, frequency = "daily")
+aggregate_imd_by_frequency(data, frequency = "daily", accumulation = "total")
 }
 \arguments{
 \item{data}{data.frame with IMD data}
 
-\item{frequency}{Character string: "daily", "monthly", "yearly"}
+\item{frequency}{Character string: "daily", "weekly", "monthly", "yearly"}
+
+\item{accumulation}{For rainfall: \code{"total"} (default, the sum over each period) or \code{"daily_mean"} (the mean daily rainfall, mm/day). Temperature is always averaged.}
 }
 \value{
-A data.frame with columns \code{date} (first day of each month or year), \code{latitude}, \code{longitude} and the value column, summed for rainfall and averaged for temperature. Returned unchanged when \code{frequency = "daily"}.
+A data.frame with columns \code{date} (first day of each week, month or
+year; weeks start on Monday), \code{latitude}, \code{longitude} and the value column: rainfall as set by \code{accumulation}, temperature averaged. Returned unchanged when \code{frequency = "daily"}.
 }
 \description{
 Aggregate IMD data by temporal frequency

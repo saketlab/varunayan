@@ -1,11 +1,14 @@
 import logging
 import os
 import sys
+import tempfile
+import threading
 from typing import Optional, Tuple
 
 from .util import get_logger
 
 logger = get_logger(level=logging.DEBUG)
+_LOCK = threading.Lock()
 
 
 def set_v_config(verbosity: int) -> None:
@@ -103,7 +106,11 @@ def setup_cdsapi_config() -> None:
     _create_config_file(api_key)
 
 
-class CDSSetupError(RuntimeError):
+class CDSAuthError(RuntimeError):
+    """CDS credentials are missing or refused."""
+
+
+class CDSSetupError(CDSAuthError):
     """CDS credentials could not be set up."""
 
 
@@ -112,6 +119,11 @@ def ensure_cdsapi_config() -> None:
     Ensure CDS API configuration exists and is valid.
     If not, guide the user through setting it up.
     """
+    with _LOCK:
+        _ensure_cdsapi_config()
+
+
+def _ensure_cdsapi_config() -> None:
     # Check if we're in a testing, documentation build, or CI/CD environment
     if (
         "pytest" in sys.modules
@@ -143,7 +155,7 @@ def ensure_cdsapi_config() -> None:
     logger.info("CDS API configuration not found or invalid.")
 
     if not sys.stdin:
-        raise RuntimeError(
+        raise CDSSetupError(
             "CDS API configuration is missing and interactive setup is unavailable. "
             "Set the CDS_API_KEY/CDSAPI_KEY environment variable or create ~/.cdsapirc manually."
         )
@@ -211,8 +223,20 @@ def _create_config_file(
     config_content = f"url: {api_url}\nkey: {api_key}"
 
     try:
-        with open(config_path, "w") as f:
-            f.write(config_content)
+        if os.path.exists(config_path):
+            with open(config_path) as f:
+                if f.read() == config_content:
+                    return
+        # another thread or process can be reading the file
+        target = os.path.realpath(config_path)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".cdsapirc.")
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(config_content)
+            os.replace(tmp, target)
+        except BaseException:
+            os.unlink(tmp)
+            raise
         logger.info(f"✓ Configuration file created at: {config_path}")
         logger.info("You can now use the CDS API!")
     except Exception as e:

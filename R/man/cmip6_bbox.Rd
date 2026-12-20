@@ -21,6 +21,7 @@ cmip6_bbox(
   months = 1:12,
   levels = NULL,
   convert_units = TRUE,
+  accumulation = "total",
   output_dir = tempdir(),
   use_cache = TRUE,
   timeout = 1800,
@@ -66,6 +67,11 @@ Ignored when \code{temporal_resolution = "fixed"}.}
 
 \item{convert_units}{If \code{TRUE} (default), converts temperature from K to
 degrees C and precipitation/water fluxes from kg m-2 s-1 to mm/day.}
+
+\item{accumulation}{With \code{temporal_resolution = "monthly"}, accumulated
+fluxes (precipitation, evaporation, snowfall, runoff) are monthly totals
+in mm (\code{"total"}, default) or mean daily amounts in mm/day
+(\code{"daily_mean"}). Unconverted fluxes stay rates.}
 
 \item{output_dir}{Directory for temporary download files (default:
 \code{tempdir()}).}

@@ -15,7 +15,7 @@ utils::globalVariables(c(
   "year", "month", "tmax", "tmin", "wbgt", "dtr", "has_data", "hot", "trop", "tx90", "tn90",
   "tx90p", "tn90p", "wsdi", "hw_day", "hw_event", "hw_len", "hw_severe", "wn_day",
   "wn_event", "wn_len", "wn_severe", "wbgt_high", "wbgt_extreme", "heat_index",
-  "hi_danger", "wet_bulb", "tw31", "terrain", "i.terrain"
+  "hi_danger", "wet_bulb", "tw31", "terrain", "i.terrain", "days_", "day_", "month_", "n_", "dim_", "scale_", ".N"
 ))
 
 # Package environment for timing data
@@ -117,6 +117,30 @@ validate_bbox <- function(north, south, east, west) {
     north > south && east > west
 }
 
+.filter_bbox <- function(data, north, south, east, west) {
+  data[
+    data$latitude >= south & data$latitude <= north &
+      data$longitude >= west & data$longitude <= east, ,
+    drop = FALSE
+  ]
+}
+
+.read_region <- function(geojson_file) {
+  if (!is.character(geojson_file) || length(geojson_file) != 1L || !file.exists(geojson_file)) {
+    stop("GeoJSON file not found: ", geojson_file, call. = FALSE)
+  }
+  region <- sf::st_read(geojson_file, quiet = TRUE)
+  if (is.na(sf::st_crs(region))) region else sf::st_transform(region, 4326)
+}
+
+.clean_months <- function(months) {
+  months <- if (is.null(months)) 1:12 else sort(unique(as.integer(months)))
+  if (length(months) == 0L || anyNA(months) || any(months < 1L | months > 12L)) {
+    stop("months must contain integers between 1 and 12.", call. = FALSE)
+  }
+  months
+}
+
 #' Convert pressure levels to the character format necessary for the CDS API
 #' @param pressure_levels Numeric or character vector of pressure levels
 #' @return Character vector of pressure levels
@@ -148,8 +172,6 @@ format_date_range <- function(start_date, end_date) {
 #' @return Character vector of time strings
 get_time_values <- function(frequency) {
   switch(frequency,
-    "hourly" = sprintf(fmt = "%02d:00", 0:23),
-    "daily" = "12:00",
     "monthly" = "12:00",
     sprintf(fmt = "%02d:00", 0:23)
   )

@@ -145,8 +145,37 @@ open_meteo_weather <- function(latitude, longitude, start_date = NULL, end_date 
     query$hourly <- fields
     query$start_date <- start_date
     query$end_date <- end_date
+    return(.parse_open_meteo(.open_meteo_history(url, query, timeout), latitude, longitude))
   }
   payload <- .request_json(url, query, timeout)
-  block <- if (current) lapply(payload$current, list) else payload$hourly
-  .parse_open_meteo(block, latitude, longitude)
+  .parse_open_meteo(lapply(payload$current, list), latitude, longitude)
+}
+
+# only archive days older than a week are final; cached, shared with Python
+.open_meteo_history <- function(url, query, timeout) {
+  key <- .source_cache_key(list(
+    source = "open_meteo", latitude = query$latitude, longitude = query$longitude,
+    start_date = query$start_date, end_date = query$end_date, fields = query$hourly
+  ))
+  path <- file.path(.source_cache_dir("open_meteo"), paste0(key, ".json.gz"))
+  if (file.exists(path)) {
+    block <- tryCatch(
+      {
+        con <- gzfile(path, "r")
+        on.exit(close(con))
+        jsonlite::fromJSON(paste(readLines(con, warn = FALSE), collapse = "\n"), simplifyVector = FALSE)
+      },
+      error = function(e) NULL
+    )
+    if (!is.null(block)) {
+      return(block)
+    }
+  }
+  block <- .request_json(url, query, timeout)$hourly
+  today <- as.Date(format(Sys.time(), tz = "UTC"))
+  if (as.Date(query$end_date) < today - 7) {
+    json <- jsonlite::toJSON(block, auto_unbox = TRUE, null = "null", na = "null", digits = NA)
+    .atomic_write(path, function(tmp) .write_gz(json, tmp))
+  }
+  block
 }

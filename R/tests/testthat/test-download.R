@@ -177,7 +177,7 @@ test_that("download_era5_single uses the monthly-means product for yearly data",
   expect_equal(unlist(req$grid), c(0.25, 0.25))
 })
 
-test_that("download_era5_single uses 12:00 for daily and monthly-means product", {
+test_that("download_era5_single uses every hour for daily and monthly-means product", {
   d <- era5_tempdir()
   on.exit(unlink(d, recursive = TRUE), add = TRUE)
   log <- new.env()
@@ -187,7 +187,7 @@ test_that("download_era5_single uses 12:00 for daily and monthly-means product",
   )
 
   suppressMessages(do.call(download_era5_single, era5_dl_args(d, frequency = "daily", retry_attempts = 0)))
-  expect_equal(unlist(log$requests[[1]]$time), "12:00")
+  expect_equal(unlist(log$requests[[1]]$time), sprintf("%02d:00", 0:23))
 
   suppressMessages(do.call(download_era5_single, era5_dl_args(d,
     frequency = "monthly", start_date = "2022-11-01", end_date = "2023-02-28",
@@ -197,7 +197,7 @@ test_that("download_era5_single uses 12:00 for daily and monthly-means product",
   expect_equal(req$dataset_short_name, "reanalysis-era5-single-levels-monthly-means")
   expect_equal(unlist(req$product_type), "monthly_averaged_reanalysis")
   expect_equal(unlist(req$year), c("2022", "2023"))
-  expect_equal(unlist(req$month), c("11", "12", "01", "02"))
+  expect_equal(unlist(req$month), c("01", "02", "11", "12"))
   expect_null(req$area)
   expect_null(req$date)
 
@@ -226,7 +226,7 @@ test_that("download_era5_single extracts a zipped download", {
     }
   )
   res <- suppressMessages(do.call(download_era5_single, era5_dl_args(d, retry_attempts = 0)))
-  expect_equal(basename(res), "data_stream-oper.nc")
+  expect_match(basename(res), "^download.*\\.nc$")
   expect_true(file.exists(res))
   expect_false(file.exists(file.path(d, "download.zip")))
   df <- suppressMessages(process_netcdf_to_dataframe(res))
@@ -282,13 +282,14 @@ test_that("download_era5_single signals too-large and generic failures", {
     get_cds_credentials = function(...) TRUE,
     wf_request = era5_failing_wf_request("the request is too large")
   )
-  expect_warning(
-    expect_error(
-      suppressMessages(do.call(download_era5_single, era5_dl_args(d, retry_attempts = 0))),
-      class = "cds_request_too_large"
-    ),
-    "Download failed on attempt 1"
+  # a size error is not retried
+  log <- new.env()
+  local_mocked_bindings(wf_request = era5_failing_wf_request("the request is too large", log))
+  expect_error(
+    suppressMessages(do.call(download_era5_single, era5_dl_args(d, retry_attempts = 5))),
+    class = "cds_request_too_large"
   )
+  expect_equal(log$n, 1L)
 
   local_mocked_bindings(wf_request = era5_failing_wf_request("connection reset"))
   expect_warning(
@@ -338,8 +339,9 @@ test_that("download_era5_single saves to and reuses the cache", {
     "The package uses cached data"
   ))
   expect_length(log$requests, 1)
-  expect_true(file.exists(file.path(d, "second.nc")))
-  expect_equal(res, file.path(d, "second.nc"))
+  # returns the cached file itself
+  expect_true(.in_cache(res))
+  expect_false(file.exists(file.path(d, "second.nc")))
 })
 
 test_that("download_era5_pressure builds the request and caches the result", {
@@ -360,7 +362,7 @@ test_that("download_era5_pressure builds the request and caches the result", {
   req <- log$requests[[1]]
   expect_equal(req$dataset_short_name, "reanalysis-era5-pressure-levels")
   expect_equal(unlist(req$pressure_level), "850")
-  expect_equal(unlist(req$time), "12:00")
+  expect_equal(unlist(req$time), sprintf("%02d:00", 0:23))
 
   args$output_file <- file.path(d, "again.nc")
   msgs <- testthat::capture_messages(do.call(download_era5_pressure, args))
@@ -372,32 +374,38 @@ test_that("download_era5_pressure builds the request and caches the result", {
   args$frequency <- "hourly"
   suppressMessages(do.call(download_era5_pressure, args))
   expect_equal(unlist(log$requests[[2]]$time), sprintf("%02d:00", 0:23))
+  # monthly and yearly come from the monthly-means product, as in Python
   args$frequency <- "monthly"
   suppressMessages(do.call(download_era5_pressure, args))
-  expect_equal(unlist(log$requests[[3]]$time), "12:00")
+  req <- log$requests[[3]]
+  expect_equal(req$dataset_short_name, "reanalysis-era5-pressure-levels-monthly-means")
+  expect_equal(unlist(req$product_type), "monthly_averaged_reanalysis")
+  expect_equal(unlist(req$time), "00:00")
+  expect_null(req$date)
 })
 
 test_that("download_era5_pressure maps errors to informative messages", {
   d <- era5_tempdir()
   on.exit(unlink(d, recursive = TRUE), add = TRUE)
-  args <- era5_dl_args(d, variables = "temperature", pressure_levels = "500")
+  args <- era5_dl_args(d, variables = "temperature", pressure_levels = "500", retry_attempts = 0)
   local_mocked_bindings(get_cds_credentials = function(...) TRUE)
 
+  # the same retries as single levels
   run <- function(msg) {
     local_mocked_bindings(wf_request = era5_failing_wf_request(msg), .env = parent.frame())
-    suppressMessages(do.call(download_era5_pressure, args))
+    suppressWarnings(suppressMessages(do.call(download_era5_pressure, args)))
   }
   expect_error(run("401 Client Error"), "Authentication failed")
   expect_error(run("cost limits exceeded"), class = "cds_request_too_large")
-  expect_error(run("Operation timed out"), "Timeout of the request")
-  expect_error(run("server is busy"), "The CDS server is busy")
-  expect_error(run("weird failure"), "Download failed: weird failure")
+  expect_error(run("Operation timed out"), "Download failed after 1 attempts")
+  expect_error(run("server is busy"), "Download failed after 1 attempts")
+  expect_error(run("weird failure"), "Download failed after 1 attempts: weird failure", class = "cds_request_failed")
 
   local_mocked_bindings(get_cds_credentials = function(...) FALSE)
   expect_error(do.call(download_era5_pressure, args), "Cannot find the CDS credentials")
 })
 
-test_that("extract_zip_to_nc handles single, multiple and empty archives", {
+test_that("extract_zip_to_nc extracts every NetCDF file, each under its own name", {
   src <- era5_tempdir("src")
   out <- era5_tempdir("out")
   on.exit(unlink(c(src, out), recursive = TRUE), add = TRUE)
@@ -407,15 +415,15 @@ test_that("extract_zip_to_nc handles single, multiple and empty archives", {
 
   z1 <- era5_make_zip(file.path(src, "one.zip"), file.path(src, "a.nc"))
   res <- suppressMessages(extract_zip_to_nc(z1, out))
-  expect_equal(res, file.path(out, "a.nc"))
-  expect_true(file.exists(res))
+  expect_length(res, 1)
+  expect_match(basename(res), "^one.*\\.nc$")
   expect_false(file.exists(z1))
-  expect_false(dir.exists(file.path(out, "extracted")))
+  expect_length(list.files(out, pattern = "^extracted"), 0)
 
   z2 <- era5_make_zip(file.path(src, "two.zip"), file.path(src, c("a.nc", "b.nc")))
-  suppressMessages(expect_message(res2 <- extract_zip_to_nc(z2, out), "The package merges 2 NetCDF files"))
-  expect_equal(basename(res2), "merged_a.nc")
-  df <- suppressMessages(process_netcdf_to_dataframe(res2))
+  res2 <- suppressMessages(extract_zip_to_nc(z2, out))
+  expect_length(res2, 2)
+  df <- suppressMessages(combine_netcdf_files(res2))
   expect_setequal(unique(df$variable), c("t2m", "tp"))
   expect_equal(sort(unique(df$value[df$variable == "tp"])), c(1, 2))
 
@@ -423,53 +431,46 @@ test_that("extract_zip_to_nc handles single, multiple and empty archives", {
   expect_error(suppressMessages(extract_zip_to_nc(z3, out)), "The ZIP archive does not contain NetCDF files")
 })
 
-test_that("merge_nc_files combines variables and preserves dimensions", {
-  d <- era5_tempdir()
-  on.exit(unlink(d, recursive = TRUE), add = TRUE)
-  a <- file.path(d, "a.nc")
-  b <- file.path(d, "b.nc")
-  era5_make_nc(a)
-  era5_make_nc(b, vars = list(tp = function(lon, lat, tidx) lat))
-  m <- suppressMessages(merge_nc_files(c(a, b), d))
-  expect_equal(m, file.path(d, "merged_a.nc"))
-
-  nc <- ncdf4::nc_open(m)
-  on.exit(ncdf4::nc_close(nc), add = TRUE, after = FALSE)
-  expect_setequal(names(nc$var), c("t2m", "tp"))
-  expect_setequal(names(nc$dim), c("longitude", "latitude", "valid_time"))
-  expect_equal(nc$dim$valid_time$units, "seconds since 1970-01-01")
-  expect_equal(as.vector(ncdf4::ncvar_get(nc, "tp"))[1:3], c(20, 20, 20))
-
-  # only metadata variables -> error
-  e <- file.path(d, "meta.nc")
-  dlon <- ncdf4::ncdim_def("longitude", "degrees_east", 1)
-  nc2 <- ncdf4::nc_create(e, list(ncdf4::ncvar_def("expver", "1", list(dlon))))
-  ncdf4::ncvar_put(nc2, "expver", 1)
-  ncdf4::nc_close(nc2)
-  expect_error(merge_nc_files(e, d), "The NetCDF files do not contain climate variables")
-})
-
-test_that("find_and_extract_download finds output, zip or target files", {
+test_that("find_download finds output, zip or target files", {
   d <- era5_tempdir()
   on.exit(unlink(d, recursive = TRUE), add = TRUE)
   out <- file.path(d, "req.nc")
 
-  expect_error(find_and_extract_download(out, "target.nc"), "Cannot find the downloaded file")
+  expect_error(find_download(out, "target.nc"), "Cannot find the downloaded file")
 
   era5_make_nc(file.path(d, "target.nc"))
-  expect_same_path(find_and_extract_download(out, "target.nc"), file.path(d, "target.nc"))
+  expect_same_path(find_download(out, "target.nc"), file.path(d, "target.nc"))
 
   era5_make_nc(out)
-  expect_equal(find_and_extract_download(out, "target.nc"), out)
+  expect_equal(find_download(out, "target.nc"), out)
 
   file.remove(out)
   src <- era5_tempdir("src")
   on.exit(unlink(src, recursive = TRUE), add = TRUE)
   era5_make_nc(file.path(src, "inner.nc"))
   era5_make_zip(file.path(d, "req.zip"), file.path(src, "inner.nc"))
-  res <- suppressMessages(find_and_extract_download(out, "zzz.nc"))
-  expect_same_path(res, file.path(d, "inner.nc"))
-  expect_false(file.exists(file.path(d, "req.zip")))
+  expect_same_path(find_download(out, "zzz.nc"), file.path(d, "req.zip"))
+})
+
+test_that("a ZIP under a .nc name is extracted, and cached as a ZIP", {
+  era5_local_cache()
+  d <- era5_tempdir()
+  on.exit(unlink(d, recursive = TRUE), add = TRUE)
+  src <- era5_tempdir("src")
+  on.exit(unlink(src, recursive = TRUE), add = TRUE)
+  era5_make_nc(file.path(src, "inner.nc"))
+  era5_make_zip(file.path(src, "payload.zip"), file.path(src, "inner.nc"))
+  local_mocked_bindings(
+    get_cds_credentials = function(...) TRUE,
+    wf_request = function(request, transfer, path, ...) {
+      out <- file.path(path, request$target)
+      file.copy(file.path(src, "payload.zip"), out)
+      out
+    }
+  )
+  res <- suppressMessages(do.call(download_era5_single, era5_dl_args(d, use_cache = TRUE)))
+  expect_equal(nrow(suppressMessages(process_netcdf_to_dataframe(res))), 12)
+  expect_match(suppressMessages(list_cache("era5"))$file, "\\.zip$")
 })
 
 test_that("validate_era5_variables caches lists per dataset type", {
@@ -499,7 +500,7 @@ test_that("download_era5_pressure handles zipped and path-less downloads", {
     }
   )
   res <- suppressMessages(do.call(download_era5_pressure, args))
-  expect_same_path(res, file.path(d, "pl.nc"))
+  expect_match(basename(res), "^dl.*\\.nc$")
   expect_equal(nrow(suppressMessages(process_netcdf_to_dataframe(res))), 12)
 
   local_mocked_bindings(wf_request = function(request, transfer, path, ...) {
@@ -508,4 +509,15 @@ test_that("download_era5_pressure handles zipped and path-less downloads", {
   })
   res <- suppressMessages(do.call(download_era5_pressure, args))
   expect_equal(res, file.path(d, "out.nc"))
+})
+
+test_that("without the cache, a chunk uses its parallel download from output_dir", {
+  d <- era5_tempdir()
+  on.exit(unlink(d, recursive = TRUE), add = TRUE)
+  args <- era5_dl_args(d, use_cache = FALSE)
+  request <- .era5_request(args$variables, args$start_date, args$end_date, FALSE, args$area, 0.25)
+  era5_make_nc(file.path(d, paste0(.era5_request_key(request), ".download")))
+  local_mocked_bindings(wf_request = function(...) stop("no download expected"))
+  res <- suppressMessages(do.call(download_era5_single, args))
+  expect_equal(nrow(suppressMessages(process_netcdf_to_dataframe(res))), 12)
 })

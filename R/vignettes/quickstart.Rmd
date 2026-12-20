@@ -18,7 +18,7 @@ knitr::opts_chunk$set(
 
 Varunayan = Varun + ayan. In Vedic mythology, Varun is the god of the sky, order, truth and water. In Sanskrit, ayan means path.
 
-The varunayan package downloads climate variables for any region of the globe from [ERA5](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels). ERA5 is a reanalysis. It combines models and historical observations to estimate many atmospheric, land and ocean variables from 1940 to the present. The package gets the data from the [Copernicus Climate Data Store](https://cds.climate.copernicus.eu/) (CDS).
+varunayan downloads [ERA5](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels) climate data for any region of the globe. ERA5 is a reanalysis: ECMWF combines a weather model with historical observations to estimate atmospheric, land and ocean variables from 1940 to the present. The data come from the [Copernicus Climate Data Store](https://cds.climate.copernicus.eu/) (CDS).
 
 ```{r setup}
 library(varunayan)
@@ -26,7 +26,7 @@ library(varunayan)
 
 ## CDS credentials
 
-To get ERA5 data, you must have a [CDS API key](https://cds.climate.copernicus.eu/how-to-api). Save the key one time only.
+To get ERA5 data, you must have a [CDS API key](https://cds.climate.copernicus.eu/how-to-api). You save it once.
 
 ```{r era5-setup, eval = FALSE}
 setup_cds_credentials(key = "your-personal-access-token")
@@ -42,12 +42,12 @@ The three download functions share these arguments.
 | `variables` | ERA5 variable names, for example `"2m_temperature"`. |
 | `start_date`, `end_date` | Dates as `"YYYY-MM-DD"`. |
 | `frequency` | `"hourly"` (default), `"daily"`, `"weekly"`, `"monthly"` or `"yearly"`. |
-| `resolution` | Grid size in degrees (default 0.25). |
+| `resolution` | Grid size in degrees (default 0.25). `era5ify_point()` does not have it. |
 | `dataset_type`, `pressure_levels` | Use `"pressure"` and a vector such as `"850"` for pressure-level data. |
 
 ## Data for a bounding box
 
-`era5ify_bbox()` gets the grid cells inside a box. This example gets the daily temperature and precipitation around Delhi for five days.
+`era5ify_bbox()` returns the grid cells inside a box, here five days of daily temperature and precipitation around Delhi. Daily values on the 0.25 degree grid come from ECMWF's daily statistics. For precipitation and for maximum and minimum temperature, a day runs from 01:00 UTC to 00:00 UTC the next day; for other variables it runs from 00:00 to 23:00.
 
 The output is in long format: one row for each time, grid cell and variable. The `variable` column holds the ERA5 short name (`t2m` is 2 m temperature, `tp` is total precipitation). Temperatures are in °C. Precipitation is in mm and is the total for each day.
 
@@ -82,7 +82,7 @@ head(states)
 
 ## Data for a point
 
-`era5ify_point()` keeps the grid cell nearest to a latitude and longitude. This example gets the daily temperature and precipitation in Mumbai for the first week of August 2024, during the monsoon.
+`era5ify_point()` returns the grid cell nearest to a latitude and longitude, here daily temperature and precipitation in Mumbai for the first week of August 2024, during the monsoon.
 
 ```{r era5-point, eval = FALSE}
 mumbai <- era5ify_point(
@@ -98,9 +98,9 @@ mumbai
 
 ## Data at pressure levels
 
-ERA5 also gives the atmosphere at 37 pressure levels, from 1000 hPa (near the surface) to 1 hPa. A lower pressure is a higher altitude: 850 hPa is approximately 1.5 km and 200 hPa is approximately 12 km. Set `dataset_type = "pressure"` and give the levels in `pressure_levels`. The output has a `pressure_level` column (hPa).
+ERA5 also has 37 pressure levels, from 1000 hPa near the surface up to 1 hPa. 850 hPa is about 1.5 km above sea level and 200 hPa about 12 km. Set `dataset_type = "pressure"` and give the levels in `pressure_levels`. The output has a `pressure_level` column (hPa).
 
-This example gets the daily temperature at six levels over Delhi for three days. `spatial_mean()` with `by = "pressure_level"` gives the mean temperature at each level. The temperature decreases as the altitude increases.
+Here we get daily temperature at six levels over Delhi for three days, and `spatial_mean()` with `by = "pressure_level"` averages each level. Temperature falls with height.
 
 ```{r era5-pressure, eval = FALSE}
 profile <- era5ify_bbox(
@@ -125,7 +125,7 @@ plot_series(spatial_mean(profile, "value", by = "pressure_level"),
 
 ## Variable search
 
-ERA5 has hundreds of variables. `search_variable()` finds the variables that match a word, in the single-level and pressure-level datasets.
+`search_variable()` searches the hundreds of single-level and pressure-level ERA5 variables for a word.
 
 ```{r search, message = FALSE}
 search_variable("temperature", dataset_type = "all")
@@ -133,7 +133,7 @@ search_variable("temperature", dataset_type = "all")
 
 ## Variable descriptions
 
-`describe_variables()` gives a description and the unit of each variable.
+`describe_variables()` gives a description and the unit of each variable. The catalog lists the original ERA5 units (K, m, Pa); the download functions convert temperature to °C and precipitation to mm.
 
 ```{r describe, message = FALSE}
 describe_variables(
@@ -144,7 +144,7 @@ describe_variables(
 
 ## IMD data
 
-The India Meteorological Department (IMD) gives gridded rainfall and temperature for India. You do not need credentials for IMD data.
+The India Meteorological Department (IMD) publishes gridded rainfall and temperature for India. IMD downloads need no credentials.
 
 ```{r imd, eval = FALSE}
 rain <- imd_rainfall_bbox(

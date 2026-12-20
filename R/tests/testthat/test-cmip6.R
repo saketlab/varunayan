@@ -1,5 +1,3 @@
-# Mocked unit tests for Copernicus CDS CMIP6 support (no network or credentials)
-
 make_cmip6_zip <- function(path, var_name = "tas", units = "K",
                            lons = c(70, 75, 290), lats = c(15, 20),
                            time_vals = c(15, 45),
@@ -53,8 +51,10 @@ test_that("CMIP6 metadata catalogs have expected dimensions and columns", {
   expect_equal(nrow(vars), 51L)
   expect_equal(
     names(vars),
-    c("variable", "cmip6_name", "description", "raw_unit", "unit",
-      "requires_level", "temporal_resolution", "era5_equivalent")
+    c(
+      "variable", "cmip6_name", "description", "raw_unit", "unit",
+      "requires_level", "temporal_resolution", "era5_equivalent"
+    )
   )
   expect_equal(sum(vars$requires_level), 6L)
   expect_true("near_surface_air_temperature" %in% vars$variable)
@@ -147,10 +147,18 @@ test_that("CF calendar parser decodes standard, noleap, all_leap, and 360_day ca
   tstd <- parse_t(c(58, 59, 60), "days since 2024-01-01", "proleptic_gregorian")
   expect_equal(tstd$date, c("2024-02-28", "2024-02-29", "2024-03-01"))
 
-  # months since
   tmo <- parse_t(c(0, 1, 12), "months since 2050-01-01", "standard")
   expect_equal(tmo$year, c(2050L, 2050L, 2051L))
   expect_equal(tmo$month, c(1L, 2L, 1L))
+
+  # expected dates from cftime; Python has the same cases
+  days <- c(577736, 577737, 700000)
+  dates <- function(cal) parse_t(days, "days since 0001-01-01", cal)$date
+  expect_equal(dates("standard"), c("1582-10-04", "1582-10-15", "1917-07-14"))
+  expect_equal(dates("julian"), c("1582-10-04", "1582-10-05", "1917-07-01"))
+  expect_equal(dates("proleptic_gregorian"), c("1582-10-16", "1582-10-17", "1917-07-16"))
+  expect_equal(parse_t(47.5, "hours since 1850-01-01 00:30", "")$date, "1850-01-03")
+  expect_error(parse_t(1, "days since 1850-01-01", "lunar"), "Unsupported calendar")
 })
 
 test_that("cmip6_bbox parses ZIP NetCDF, wraps 0..360 lon, converts units, and caches", {
@@ -175,7 +183,8 @@ test_that("cmip6_bbox parses ZIP NetCDF, wraps 0..360 lon, converts units, and c
       if (request$variable == "precipitation") {
         # 1e-4 kg m-2 s-1 = 8.64 mm/day
         make_cmip6_zip(
-          zip_path, var_name = "pr", units = "kg m-2 s-1",
+          zip_path,
+          var_name = "pr", units = "kg m-2 s-1",
           lons = c(70, 75, 290), lats = c(15, 20),
           time_vals = c(15, 45), time_units = "days since 2050-01-01",
           calendar = "360_day", vals = array(1e-4, dim = c(3, 2, 2))
@@ -183,7 +192,8 @@ test_that("cmip6_bbox parses ZIP NetCDF, wraps 0..360 lon, converts units, and c
       } else {
         # 300.15 K = 27.0 C
         make_cmip6_zip(
-          zip_path, var_name = "tas", units = "K",
+          zip_path,
+          var_name = "tas", units = "K",
           lons = c(70, 75, 290), lats = c(15, 20),
           time_vals = c(15, 45), time_units = "days since 2050-01-01",
           calendar = "360_day", vals = array(300.15, dim = c(3, 2, 2))
@@ -191,7 +201,7 @@ test_that("cmip6_bbox parses ZIP NetCDF, wraps 0..360 lon, converts units, and c
       }
       zip_path
     },
-    .package = "ecmwfr"
+    .package = "varunayan"
   )
 
   df <- suppressMessages(cmip6_bbox(
@@ -214,13 +224,10 @@ test_that("cmip6_bbox parses ZIP NetCDF, wraps 0..360 lon, converts units, and c
     rep(27.0, 8L),
     tolerance = 1e-6
   )
-  expect_equal(
-    df$value[df$variable == "precipitation"],
-    rep(8.64, 8L),
-    tolerance = 1e-6
-  )
+  # 8.64 mm/day: monthly totals by default (31 days in Jan, 28 in Feb 2050).
+  pr <- df[df$variable == "precipitation", ]
+  expect_equal(pr$value, 8.64 * ifelse(pr$month == 1, 31, 28), tolerance = 1e-6)
 
-  # Second call hits cache without calling wf_request again
   df2 <- suppressMessages(cmip6_bbox(
     variables = c("near_surface_air_temperature", "precipitation"),
     experiment = "ssp2_4_5",
@@ -229,11 +236,51 @@ test_that("cmip6_bbox parses ZIP NetCDF, wraps 0..360 lon, converts units, and c
     north = 25, south = 10, east = 80, west = 65,
     months = c(1, 2),
     output_dir = tmp_out,
-    use_cache = TRUE
+    use_cache = TRUE,
+    accumulation = "daily_mean"
   ))
   expect_equal(calls, 2L)
-  expect_equal(df2, df)
+  expect_equal(df2[names(df2) != "value"], df[names(df) != "value"])
+  expect_equal(df2$value[df2$variable == "precipitation"], rep(8.64, 8L), tolerance = 1e-6)
   expect_equal(cache_stats()$n_cmip6, 2L)
+})
+
+test_that("cmip6 requests go to CDS as one batch, with and without the cache", {
+  withr::local_options(varunayan.cache_dir = withr::local_tempdir(), varunayan.cds_workers = 3L)
+  tmp_out <- withr::local_tempdir()
+  batches <- list()
+  local_mocked_bindings(
+    .require_cds_credentials = function() invisible(TRUE),
+    wf_request = function(...) stop("not in the batch")
+  )
+  local_mocked_bindings(
+    wf_request_batch = function(request_list, workers, path, ...) {
+      batches[[length(batches) + 1L]] <<- vapply(request_list, function(r) r$experiment, "")
+      for (r in request_list) {
+        make_cmip6_zip(
+          file.path(path, r$target),
+          var_name = "tas", units = "K", lons = c(70, 75), lats = c(15, 20),
+          time_vals = 15, time_units = "days since 2050-01-01", calendar = "standard",
+          vals = array(if (r$experiment == "ssp2_4_5") 290.15 else 300.15, dim = c(2, 2, 1))
+        )
+      }
+    },
+    .package = "ecmwfr"
+  )
+  run <- function(use_cache) {
+    suppressMessages(cmip6_bbox(
+      "near_surface_air_temperature", c("ssp2_4_5", "ssp5_8_5"), "cnrm_cm6_1", 2050, 2050,
+      north = 25, south = 10, east = 80, west = 65, months = 1,
+      output_dir = tmp_out, use_cache = use_cache
+    ))
+  }
+  uncached <- run(FALSE)
+  expect_equal(unique(uncached$experiment), c("ssp2_4_5", "ssp5_8_5"))
+  expect_equal(uncached$value, rep(c(17, 27), each = 4), tolerance = 1e-5)
+  expect_length(list.files(tmp_out), 0)
+  expect_equal(run(TRUE), uncached)
+  expect_equal(run(TRUE), uncached)
+  expect_equal(batches, rep(list(c("ssp2_4_5", "ssp5_8_5")), 2))
 })
 
 test_that("cmip6_point selects nearest grid cell and handles pressure levels and fixed vars", {
@@ -250,15 +297,16 @@ test_that("cmip6_point selects nearest grid cell and handles pressure levels and
       zip_path <- file.path(path, request$target)
       if (request$temporal_resolution == "fixed") {
         make_cmip6_zip(
-          zip_path, var_name = "orog", units = "m",
+          zip_path,
+          var_name = "orog", units = "m",
           lons = c(72, 74), lats = c(18, 20),
           vals = array(c(100, 200, 300, 400), dim = c(2, 2)),
           include_time = FALSE
         )
       } else {
-        # Pressure level air_temperature at 85000 Pa and 50000 Pa
         make_cmip6_zip(
-          zip_path, var_name = "ta", units = "K",
+          zip_path,
+          var_name = "ta", units = "K",
           lons = c(72, 74), lats = c(18, 20),
           plev = c(85000, 50000),
           time_vals = c(0, 1), time_units = "days since 2050-05-01",
@@ -268,7 +316,7 @@ test_that("cmip6_point selects nearest grid cell and handles pressure levels and
       }
       zip_path
     },
-    .package = "ecmwfr"
+    .package = "varunayan"
   )
 
   # Nearest cell to (19.8, 72.1) is (20, 72)
@@ -325,14 +373,15 @@ test_that("cmip6_geojson filters points to GeoJSON polygon", {
     wf_request = function(request, transfer = TRUE, path = tempdir(), ...) {
       zip_path <- file.path(path, request$target)
       make_cmip6_zip(
-        zip_path, var_name = "tas", units = "K",
+        zip_path,
+        var_name = "tas", units = "K",
         lons = c(70, 75), lats = c(15, 20),
         time_vals = c(15), time_units = "days since 2050-01-01",
         calendar = "standard", vals = array(298.15, dim = c(2, 2, 1))
       )
       zip_path
     },
-    .package = "ecmwfr"
+    .package = "varunayan"
   )
 
   df_geo <- suppressMessages(cmip6_geojson(

@@ -367,3 +367,14 @@ test_that("IMD plains floor is inclusive at exactly 40 C", {
   r <- heatwave_days(hw_dates, tmax, baseline = c(2001, 2002))
   expect_equal(r$date[r$day], hw_dates[i + 0:1])
 })
+
+test_that("accumulation = 'daily_mean' gives mean daily rainfall", {
+  d <- daily_frame("rainfall")
+  m <- suppressMessages(aggregate_imd_by_frequency(d, "monthly", accumulation = "daily_mean"))
+  want <- stats::aggregate(rainfall ~ format(date, "%Y-%m") + latitude + longitude, data = d, FUN = mean)
+  names(want)[1] <- "ym"
+  m$ym <- format(m$date, "%Y-%m")
+  both <- merge(m, want, by = c("ym", "latitude", "longitude"))
+  expect_equal(both$rainfall.x, both$rainfall.y, tolerance = 1e-10)
+  expect_error(aggregate_imd_by_frequency(d, "monthly", accumulation = "mean"), "accumulation")
+})

@@ -7,7 +7,7 @@
 list_cache(source = NULL)
 }
 \arguments{
-\item{source}{Filter by source: "era5", "imd", "cru_ts", "hadex3", "cmip6", "nexgddp", or NULL for all}
+\item{source}{Filter by source: \code{"era5"}, \code{"imd"}, \code{"cru_ts"}, \code{"hadex3"}, \code{"cmip6"}, \code{"nexgddp"}, \code{"modis"}, \code{"open_meteo"}, or \code{NULL} for all}
 }
 \value{
 A data.frame with columns \code{file}, \code{source}, \code{size_mb} and \code{modified}, one row per cached file; zero rows if the cache is empty.

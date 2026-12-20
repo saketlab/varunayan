@@ -5,41 +5,12 @@
 CDS_FIELD_LIMIT_HOURLY <- 120000L # reanalysis (hourly/daily)
 CDS_FIELD_LIMIT_MONTHLY <- 10000L # monthly-means product
 
-#' Estimate the number of CDS "fields" in a request
-#'
-#' The CDS API has a limit of 120,000 fields for each hourly or daily reanalysis
-#' request. The limit for monthly means is 10,000 fields. A field is one
-#' variable x one time step x one pressure level.
-#'
-#' @param n_variables Number of requested variables
-#' @param start_date Start date
-#' @param end_date End date
-#' @param frequency "hourly", "daily", or "monthly"
-#' @param n_pressure_levels Number of pressure levels (1 for single-level)
-#' @return Integer number of estimated fields
-#' @keywords internal
-estimate_cds_fields <- function(n_variables, start_date, end_date, frequency,
-                                n_pressure_levels = 1L) {
-  s <- as.Date(start_date)
-  e <- as.Date(end_date)
-
-  if (frequency == "monthly") {
-    n_timesteps <- (as.integer(format(e, "%Y")) - as.integer(format(s, "%Y"))) * 12L +
-      (as.integer(format(e, "%m")) - as.integer(format(s, "%m"))) + 1L
-  } else {
-    n_days <- as.integer(e - s) + 1L
-    times_per_day <- if (frequency == "hourly") 24L else 1L
-    n_timesteps <- n_days * times_per_day
-  }
-
-  as.integer(n_variables) * n_timesteps * as.integer(n_pressure_levels)
-}
-
 #' Calculate the optimal chunk size for the CDS field limits
 #'
 #' The function uses 90% of the CDS limit to keep a margin. For monthly
 #' frequency, it returns the maximum number of years. For hourly or daily
-#' frequency, it returns the maximum number of days.
+#' frequency, it returns the maximum number of days, at most a year, so that
+#' long requests become several jobs that CDS runs side by side.
 #'
 #' @param n_variables Number of variables
 #' @param frequency "hourly", "daily", or "monthly"
@@ -51,15 +22,127 @@ compute_optimal_chunk_size <- function(n_variables, frequency,
   n_vars <- as.integer(n_variables) * as.integer(n_pressure_levels)
 
   if (frequency == "monthly") {
-    # CDS monthly-means: field = n_vars * 12_months_per_year * n_years
-    # The limit is 10,000 fields. Use 90% of the limit.
     max_years <- (CDS_FIELD_LIMIT_MONTHLY * 0.9) %/% (n_vars * 12L)
     return(as.integer(max(min(max_years, 30L), 1L)))
   }
 
-  times_per_day <- if (frequency == "hourly") 24L else 1L
-  max_days <- CDS_FIELD_LIMIT_HOURLY %/% (n_vars * times_per_day)
-  as.integer(min(max(max_days, 1L), 3650L))
+  max_days <- (CDS_FIELD_LIMIT_HOURLY * 0.9) %/% (n_vars * 24L)
+  as.integer(min(max(max_days, 1L), 366L))
+}
+
+.year_start <- function(y) as.Date(sprintf("%d-01-01", y))
+.year_end <- function(y) as.Date(sprintf("%d-12-31", y))
+.year <- function(d) as.integer(format(d, "%Y"))
+.month <- function(d) as.integer(format(d, "%m"))
+
+.DAILY_STATISTICS <- c(sum = "daily_sum", max = "daily_maximum", min = "daily_minimum", mean = "daily_mean")
+
+# as Python's _era5_chunks(); CDS takes every year x month pair of a monthly chunk
+.era5_chunks <- function(start_dt, end_dt, frequency, variables, n_levels = 1L, resolution = 0.25) {
+  start_dt <- as.Date(start_dt)
+  end_dt <- as.Date(end_dt)
+  chunk <- function(vars, product, start, end, statistic = NULL) {
+    list(
+      variables = vars, product = product, statistic = statistic, start = start, end = end,
+      shift = .needs_shift(product, frequency, vars)
+    )
+  }
+  days_in <- function(vars, product, start, end, statistic = NULL) {
+    days <- compute_optimal_chunk_size(length(vars), "hourly", n_levels)
+    lapply(seq(start, end, by = days), function(s) chunk(vars, product, s, min(s + days - 1L, end), statistic))
+  }
+
+  if (frequency %in% c("daily", "weekly") && resolution == 0.25) {
+    groups <- split(variables, .DAILY_STATISTICS[vapply(variables, .aggregation_method, "")])
+    # a request covers one year
+    return(unlist(lapply(sort(names(groups)), function(stat) {
+      unlist(lapply(seq(.year(start_dt), .year(end_dt)), function(y) {
+        days_in(groups[[stat]], "daily", max(start_dt, .year_start(y)), min(end_dt, .year_end(y)), stat)
+      }), recursive = FALSE)
+    }), recursive = FALSE))
+  }
+
+  monthly <- frequency %in% c("monthly", "yearly")
+  hourly_vars <- if (monthly) intersect(variables, .MONTHLY_MEANS_UNSUPPORTED) else variables
+  monthly_vars <- setdiff(variables, hourly_vars)
+  chunks <- list()
+
+  if (length(monthly_vars)) {
+    sy <- .year(start_dt)
+    ey <- .year(end_dt)
+    spans <- if (sy == ey) {
+      list(c(start_dt, end_dt))
+    } else {
+      first <- if (.month(start_dt) > 1L) sy + 1L else sy
+      last <- if (.month(end_dt) < 12L) ey - 1L else ey
+      years <- compute_optimal_chunk_size(length(monthly_vars), "monthly", n_levels)
+      full <- if (first <= last) {
+        lapply(seq(first, last, by = years), function(y) c(.year_start(y), .year_end(min(y + years - 1L, last))))
+      }
+      c(
+        if (first > sy) list(c(start_dt, .year_end(sy))),
+        full,
+        if (last < ey) list(c(.year_start(ey), end_dt))
+      )
+    }
+    chunks <- lapply(spans, function(s) chunk(monthly_vars, "monthly", s[1], s[2]))
+  }
+  if (length(hourly_vars)) chunks <- c(chunks, days_in(hourly_vars, "hourly", start_dt, end_dt))
+  chunks
+}
+
+# as Python's _needs_shift()
+.needs_shift <- function(product, frequency, variables) {
+  product == "hourly" && frequency != "hourly" && any(.is_period_var(variables))
+}
+
+# a day of period-ending values runs 01:00 to 00:00, as Python's _to_period_start()
+.to_period_start <- function(data, start, end, shift = TRUE) {
+  if (shift) {
+    vars <- unique(data$variable)
+    p <- data$variable %in% vars[.is_period_var(vars)]
+    data$datetime[p] <- data$datetime[p] - 3600
+  }
+  d <- as.Date(data$datetime, tz = "UTC")
+  data[d >= as.Date(start) & d <= as.Date(end), , drop = FALSE]
+}
+
+# only maxima and minima give the same result in two steps; as Python's _process_to_months()
+.to_months <- function(data) {
+  methods <- vapply(unique(data$variable), .aggregation_method, "")
+  if (!length(methods) || !all(methods %in% c("max", "min"))) {
+    return(data)
+  }
+  dt <- data.table::as.data.table(data)[!is.na(value)]
+  # formatting every row is slow
+  times <- unique(dt$datetime)
+  months <- as.POSIXct(format(times, "%Y-%m-01", tz = "UTC"), tz = "UTC")
+  dt[, datetime := months[match(datetime, times)]]
+  by <- intersect(c("datetime", "latitude", "longitude", "pressure_level", "variable"), names(dt))
+  as.data.frame(dt[, list(value = if (methods[[.BY$variable]] == "max") max(value) else min(value)), by = by])
+}
+
+# as Python's _split_chunk()
+.split_chunk <- function(start, end, monthly, depth) {
+  span <- as.numeric(end - start)
+  if (depth > 6 || (!monthly && span < 30)) {
+    stop(
+      "The request is still too large after the split to ", span, " days (depth ", depth,
+      "). Decrease the area or the resolution.",
+      call. = FALSE
+    )
+  }
+  mid <- start + floor(span / 2)
+  if (monthly && .year(end) > .year(start)) {
+    mid <- .year_start(.year(start) + (.year(end) - .year(start) + 1L) %/% 2L)
+  } else if (monthly) {
+    mid <- as.Date(format(mid, "%Y-%m-01"))
+    if (mid <= start) mid <- seq(as.Date(format(start, "%Y-%m-01")), by = "month", length.out = 2L)[2]
+  }
+  if (mid <= start || mid > end) {
+    stop("Cannot divide the range ", start, " to ", end, " more. Decrease the area or the resolution.", call. = FALSE)
+  }
+  list(c(start, mid - 1), c(mid, end))
 }
 
 # Temperature variables for conversion from Kelvin to Celsius
@@ -146,189 +229,71 @@ download_era5_data <- function(dataset_type, variables, start_dt, end_dt, area,
                                resolution, frequency, output_dir, request_id,
                                pressure_levels = NULL, save_raw = FALSE, use_cache = TRUE,
                                verbose = FALSE) {
-  n_vars <- length(variables)
-  n_plevels <- if (!is.null(pressure_levels)) length(pressure_levels) else 1L
-  # Yearly data comes from the monthly-means product, so use the monthly chunks.
-  if (frequency == "yearly") frequency <- "monthly"
+  if (dataset_type != "pressure") pressure_levels <- NULL
+  chunks <- .era5_chunks(
+    start_dt, end_dt, frequency, variables, max(length(pressure_levels), 1L), resolution
+  )
+  message(sprintf(fmt = "The package downloads %d chunk(s)", length(chunks)))
 
-  # Estimate the total fields. Calculate the optimal chunk size before the download.
-  total_fields <- estimate_cds_fields(n_vars, start_dt, end_dt, frequency, n_plevels)
-  field_limit <- if (frequency == "monthly") CDS_FIELD_LIMIT_MONTHLY else CDS_FIELD_LIMIT_HOURLY
-
-  if (verbose) {
-    message(sprintf(
-      "Estimated CDS fields: %s (limit: %s)", format(total_fields, big.mark = ","),
-      format(field_limit, big.mark = ",")
-    ))
+  # a shifted chunk needs 00:00 of the next day
+  last_day <- function(ch) ch$end + ch$shift
+  request_of <- function(ch) {
+    .era5_request(
+      ch$variables, ch$start, last_day(ch), ch$product == "monthly", area, resolution,
+      pressure_levels, ch$statistic
+    )
   }
+  # CDS takes daily statistics one request at a time
+  batch <- Filter(function(ch) ch$product != "daily", chunks)
+  .cds_prefetch(lapply(batch, request_of), output_dir, use_cache)
 
-  if (frequency == "monthly") {
-    max_years <- compute_optimal_chunk_size(n_vars, frequency, n_plevels)
-    start_year <- as.integer(format(as.Date(start_dt), "%Y"))
-    end_year <- as.integer(format(as.Date(end_dt), "%Y"))
-
-    if (max_years >= (end_year - start_year + 1L)) {
-      # The full range fits in one request
-      chunks <- list(list(
-        start = paste0(start_year, "-01-01"),
-        end = paste0(end_year, "-12-31")
-      ))
-    } else {
-      # Divide the range into groups of max_years
-      chunks <- list()
-      yr <- start_year
-      while (yr <= end_year) {
-        yr_end <- min(yr + max_years - 1L, end_year)
-        chunks[[length(chunks) + 1L]] <- list(
-          start = paste0(yr, "-01-01"),
-          end = paste0(yr_end, "-12-31")
-        )
-        yr <- yr_end + 1L
-      }
-    }
-
-    if (total_fields > field_limit && verbose) {
-      message(sprintf(
-        "The request is more than the %s field limit. The package divides it into %d chunk(s) of a maximum of %d year(s).",
-        format(field_limit, big.mark = ","), length(chunks), max_years
-      ))
-    }
-  } else {
-    chunk_days <- compute_optimal_chunk_size(n_vars, frequency, n_plevels)
-
-    if (total_fields > field_limit && verbose) {
-      message(sprintf(
-        "The request is more than the %s field limit. The package divides it into %d-day chunks.",
-        format(field_limit, big.mark = ","), chunk_days
-      ))
-    }
-
-    chunks <- create_temporal_chunks(start_dt, end_dt, frequency, max_days_per_chunk = chunk_days)
-  }
-
-  # Download one chunk. If CDS reports "too large", divide the chunk automatically.
-  download_chunk <- function(chunk_start, chunk_end, chunk_id, depth = 0) {
-    chunk_file <- file.path(output_dir, sprintf(
-      "%s_chunk%s_%s.nc",
-      request_id, chunk_id, format(Sys.Date(), "%Y%m%d")
-    ))
-
+  download_chunk <- function(ch, chunk_id, depth = 0) {
+    if (verbose) message(sprintf(fmt = "\nChunk %s: %s to %s", chunk_id, ch$start, ch$end))
+    args <- list(
+      variables = ch$variables, start_date = ch$start, end_date = last_day(ch), area = area,
+      resolution = resolution, frequency = if (ch$product == "monthly") "monthly" else "hourly",
+      statistic = ch$statistic,
+      output_file = file.path(output_dir, sprintf("%s_chunk%s.nc", request_id, chunk_id)),
+      use_cache = use_cache, verbose = verbose
+    )
+    if (!is.null(pressure_levels)) args$pressure_levels <- pressure_levels
     tryCatch(
-      {
-        if (dataset_type == "single") {
-          result_file <- download_era5_single(
-            variables = variables,
-            start_date = chunk_start,
-            end_date = chunk_end,
-            area = area,
-            resolution = resolution,
-            frequency = frequency,
-            output_file = chunk_file,
-            timeout = 1800,
-            retry_attempts = 5,
-            use_cache = use_cache,
-            verbose = verbose
-          )
-        } else {
-          result_file <- download_era5_pressure(
-            variables = variables,
-            pressure_levels = pressure_levels,
-            start_date = chunk_start,
-            end_date = chunk_end,
-            area = area,
-            resolution = resolution,
-            frequency = frequency,
-            output_file = chunk_file,
-            use_cache = use_cache,
-            verbose = verbose
-          )
-        }
-        return(result_file)
-      },
+      list(list(files = do.call(if (is.null(pressure_levels)) download_era5_single else download_era5_pressure, args), chunk = ch)),
       cds_request_too_large = function(e) {
-        s <- as.Date(chunk_start)
-        en <- as.Date(chunk_end)
-        span <- as.numeric(en - s)
-
-        if (span < 30 || depth > 6) {
-          stop(
-            "The request is still too large after the split to ",
-            span, " days (depth ", depth, "). Decrease the area or the resolution."
-          )
-        }
-
-        mid <- s + floor(span / 2)
-        if (frequency == "monthly") {
-          mid_year <- as.integer(format(mid, "%Y"))
-          mid <- as.Date(paste0(mid_year, "-01-01"))
-          # Make sure that mid is between start and end, and not equal to either
-          start_year <- as.integer(format(s, "%Y"))
-          end_year <- as.integer(format(en, "%Y"))
-          if (mid_year <= start_year) mid <- as.Date(paste0(start_year + 1, "-01-01"))
-          if (mid >= en) {
-            # You cannot divide a single year of monthly data. Use a daily-style split.
-            mid <- s + floor(span / 2)
-          }
-        }
-
-        # Last check: mid must be after start and before end
-        if (mid <= s || mid >= en) {
-          stop(
-            "Cannot divide the range ", chunk_start, " to ", chunk_end,
-            " more. Decrease the area or the resolution."
-          )
-        }
-
+        halves <- .split_chunk(ch$start, ch$end, ch$product == "monthly", depth)
         message(sprintf(
           "The chunk is too large (%s to %s). The package divides it at %s (depth %d)...",
-          chunk_start, chunk_end, mid, depth + 1
+          ch$start, ch$end, halves[[2]][1], depth + 1
         ))
-
-        f1 <- download_chunk(
-          chunk_start, as.character(mid - 1),
-          paste0(chunk_id, "a"), depth + 1
-        )
-        f2 <- download_chunk(
-          as.character(mid), chunk_end,
-          paste0(chunk_id, "b"), depth + 1
-        )
-        return(c(f1, f2))
+        unlist(lapply(seq_along(halves), function(h) {
+          download_chunk(
+            utils::modifyList(ch, list(start = halves[[h]][1], end = halves[[h]][2])),
+            paste0(chunk_id, letters[h]), depth + 1
+          )
+        }), recursive = FALSE)
+      },
+      cds_request_failed = function(e) {
+        if (ch$product != "daily") stop(e)
+        message("CDS did not run the daily statistics (", conditionMessage(e), "). The package downloads hourly data.")
+        hourly <- utils::modifyList(ch, list(product = "hourly", statistic = NULL))
+        hourly$shift <- .needs_shift("hourly", frequency, ch$variables)
+        download_chunk(hourly, chunk_id, depth)
       }
     )
   }
 
-  message(sprintf(fmt = "The package processes %d temporal chunks...", length(x = chunks)))
-  show_pb <- verbose && length(chunks) > 1
-  if (show_pb) {
-    pb <- txtProgressBar(min = 0, max = length(x = chunks), style = 3)
-  }
-
-  all_files <- list()
-  for (i in seq_along(along.with = chunks)) {
-    chunk <- chunks[[i]]
-    if (verbose) {
-      message(sprintf(
-        fmt = "\nChunk %s/%s: %s to %s",
-        i, length(x = chunks), chunk$start, chunk$end
-      ))
+  parts <- unlist(lapply(seq_along(chunks), function(i) download_chunk(chunks[[i]], as.character(i))), recursive = FALSE)
+  data <- combine_netcdf_files(lapply(parts, function(p) {
+    rows <- as.data.frame(data.table::rbindlist(lapply(p$files, process_netcdf_to_dataframe)))
+    if (p$chunk$product == "monthly") {
+      return(rows)
     }
-
-    files <- download_chunk(chunk$start, chunk$end, as.character(i))
-    all_files <- c(all_files, files)
-
-    if (show_pb) setTxtProgressBar(pb, i)
-  }
-  if (show_pb) close(pb)
-
-  all_files <- unlist(all_files)
-
-  if (length(all_files) == 1) {
-    list(file = all_files[1])
-  } else {
-    processed_data <- combine_netcdf_files(all_files, verbose = verbose)
-    if (!save_raw) unlink(all_files)
-    list(data = processed_data, files = all_files)
-  }
+    rows <- .to_period_start(rows, p$chunk$start, p$chunk$end, p$chunk$shift)
+    if (frequency %in% c("monthly", "yearly") && !save_raw) .to_months(rows) else rows
+  }))
+  files <- unlist(lapply(parts, `[[`, "files"))
+  if (!save_raw) .drop_downloads(files)
+  list(data = data, files = files)
 }
 
 #' Download and process ERA5 data for a GeoJSON region
@@ -348,6 +313,9 @@ download_era5_data <- function(dataset_type, variables, start_dt, end_dt, area,
 #' @param convert_units If TRUE, convert units to user-friendly formats (default: TRUE).
 #'   When TRUE, the function returns temperature variables in Celsius (converted from Kelvin).
 #'   It returns precipitation variables in mm (converted from meters).
+#' @param accumulation For accumulated variables (precipitation, evaporation,
+#'   radiation) at daily or coarser frequency: `"total"` (default, the sum over
+#'   each period) or `"daily_mean"` (the mean daily amount, for example mm/day).
 #' @param verbose If TRUE, print detailed progress messages
 #' @param level `"union"` (default) returns one row for each grid cell inside
 #'   the union of all the features. `"feature"` returns one row for each
@@ -363,6 +331,9 @@ download_era5_data <- function(dataset_type, variables, start_dt, end_dt, area,
 #'     \item Precipitation variables (e.g., total_precipitation): mm
 #'     \item Other variables: original ERA5 units
 #'   }
+#'   A day runs from 01:00 to 00:00 UTC of the next day for totals, maxima and
+#'   minima, and from 00:00 to 23:00 for other variables, as in ECMWF's daily
+#'   statistics.
 #' @export
 #' @examplesIf interactive()
 #' region <- system.file("extdata", "region.geojson", package = "varunayan")
@@ -380,8 +351,9 @@ era5ify_geojson <- function(request_id, variables, start_date, end_date, json_fi
                             dataset_type = "single", pressure_levels = NULL,
                             frequency = "hourly", resolution = 0.25,
                             save_raw = FALSE, output_dir = tempdir(), use_cache = TRUE,
-                            convert_units = TRUE, verbose = FALSE,
-                            level = c("union", "feature")) {
+                            convert_units = TRUE, accumulation = "total",
+                            verbose = FALSE, level = c("union", "feature")) {
+  .check_accumulation(accumulation)
   level <- match.arg(level)
   if (!grepl(pattern = "^https?://", json_file) && !file.exists(json_file)) {
     stop("Cannot find the GeoJSON file: ", json_file)
@@ -405,14 +377,8 @@ era5ify_geojson <- function(request_id, variables, start_date, end_date, json_fi
     output_dir, request_id, pressure_levels, save_raw, use_cache, verbose
   )
 
-  if (!is.null(result$data)) {
-    processed_data <- filter_dataframe_by_geojson(result$data, json_file)
-  } else {
-    processed_data <- filter_netcdf_by_geojson(result$file, json_file)
-    if (!save_raw && file.exists(result$file)) unlink(result$file)
-  }
-
-  processed_data <- era5_grid_output(processed_data, frequency, convert_units)
+  processed_data <- filter_dataframe_by_geojson(result$data, regions)
+  processed_data <- era5_grid_output(processed_data, frequency, convert_units, accumulation)
 
   if (level == "feature") {
     regions$feature_id <- seq_len(nrow(regions))
@@ -455,6 +421,9 @@ era5ify_geojson <- function(request_id, variables, start_date, end_date, json_fi
 #' @param convert_units If TRUE, convert units to user-friendly formats (default: TRUE).
 #'   When TRUE, the function returns temperature variables in Celsius (converted from Kelvin).
 #'   It returns precipitation variables in mm (converted from meters).
+#' @param accumulation For accumulated variables (precipitation, evaporation,
+#'   radiation) at daily or coarser frequency: `"total"` (default, the sum over
+#'   each period) or `"daily_mean"` (the mean daily amount, for example mm/day).
 #' @param verbose If TRUE, print detailed progress messages.
 #' @param ... Arguments passed to the main function (used by aliases).
 #'
@@ -464,6 +433,9 @@ era5ify_geojson <- function(request_id, variables, start_date, end_date, json_fi
 #'     \item Precipitation variables (e.g., total_precipitation): mm
 #'     \item Other variables: original ERA5 units
 #'   }
+#'   A day runs from 01:00 to 00:00 UTC of the next day for totals, maxima and
+#'   minima, and from 00:00 to 23:00 for other variables, as in ECMWF's daily
+#'   statistics.
 #' @export
 #' @examplesIf interactive()
 #' setup_cds_credentials(key = "your-cds-api-key")
@@ -481,7 +453,9 @@ era5ify_bbox <- function(request_id, variables, start_date, end_date,
                          dataset_type = "single", pressure_levels = NULL,
                          frequency = "hourly", resolution = 0.25,
                          save_raw = FALSE, output_dir = tempdir(), use_cache = TRUE,
-                         convert_units = TRUE, verbose = FALSE) {
+                         convert_units = TRUE, accumulation = "total",
+                         verbose = FALSE) {
+  .check_accumulation(accumulation)
   if (north <= south) stop("The north boundary must be more than the south boundary")
   if (east <= west) stop("The east boundary must be more than the west boundary")
   if (north > 90 || south < -90 || abs(east) > 180 || abs(west) > 180) {
@@ -503,14 +477,12 @@ era5ify_bbox <- function(request_id, variables, start_date, end_date,
     output_dir, request_id, pressure_levels, save_raw, use_cache, verbose
   )
 
-  if (!is.null(result$data)) {
-    processed_data <- result$data
-  } else {
-    processed_data <- filter_netcdf_by_bbox(result$file, north, south, east, west)
-    if (!save_raw && file.exists(result$file)) unlink(result$file)
-  }
-
-  processed_data <- era5_grid_output(processed_data, frequency, convert_units)
+  # the download area is snapped outward to the grid
+  d <- result$data
+  eps <- 1e-6
+  processed_data <- d[d$latitude >= south - eps & d$latitude <= north + eps &
+    d$longitude >= west - eps & d$longitude <= east + eps, , drop = FALSE]
+  processed_data <- era5_grid_output(processed_data, frequency, convert_units, accumulation)
 
   if (verbose) message("The package processed all the data.")
   message(sprintf(fmt = "Downloaded %s data points", nrow(x = processed_data)))
@@ -534,13 +506,16 @@ era5ify_bbox <- function(request_id, variables, start_date, end_date,
 #' @param convert_units If TRUE, convert units to user-friendly formats (default: TRUE).
 #'   When TRUE, the function returns temperature variables in Celsius (converted from Kelvin).
 #'   It returns precipitation variables in mm (converted from meters).
+#' @param accumulation For accumulated variables (precipitation, evaporation,
+#'   radiation) at daily or coarser frequency: `"total"` (default, the sum over
+#'   each period) or `"daily_mean"` (the mean daily amount, for example mm/day).
 #' @param verbose If TRUE, print detailed progress messages.
 #' @param use_timeseries_api If TRUE, use the CDS time-series endpoint. This
-#'   endpoint gives the data for a point directly. It is much faster than a
-#'   subset of a gridded download. The default is NA: use the endpoint only for
-#'   hourly single-level requests, because the endpoint supports only these
-#'   requests. Set FALSE to always use the gridded download. If the endpoint is
-#'   not available, the function automatically uses the gridded download.
+#'   endpoint gives hourly single-level data for a point directly, which is much
+#'   faster than a subset of a gridded download; daily and weekly data aggregate
+#'   it. The default is NA: use the endpoint for hourly, daily and weekly
+#'   single-level requests. Set FALSE to always use the gridded download. If the
+#'   endpoint is not available, the function uses the gridded download.
 #' @param ... Arguments passed to the main function (used by aliases).
 #'
 #' @return data.frame with processed climate data. When `convert_units = TRUE`:
@@ -549,6 +524,9 @@ era5ify_bbox <- function(request_id, variables, start_date, end_date,
 #'     \item Precipitation variables (e.g., total_precipitation): mm
 #'     \item Other variables: original ERA5 units
 #'   }
+#'   A day runs from 01:00 to 00:00 UTC of the next day for totals, maxima and
+#'   minima, and from 00:00 to 23:00 for other variables, as in ECMWF's daily
+#'   statistics.
 #' @export
 #' @examplesIf interactive()
 #' setup_cds_credentials(key = "your-cds-api-key")
@@ -565,35 +543,32 @@ era5ify_bbox <- function(request_id, variables, start_date, end_date,
 era5ify_point <- function(request_id, variables, start_date, end_date, lat, lon,
                           dataset_type = "single", pressure_levels = NULL,
                           frequency = "hourly", save_raw = FALSE, output_dir = tempdir(),
-                          use_cache = TRUE, convert_units = TRUE, verbose = FALSE,
+                          use_cache = TRUE, convert_units = TRUE,
+                          accumulation = "total", verbose = FALSE,
                           use_timeseries_api = NA) {
+  .check_accumulation(accumulation)
   if (lat < -90 || lat > 90) stop("Latitude must be between -90 and 90 degrees")
   if (lon < -180 || lon > 180) stop("Longitude must be between -180 and 180 degrees")
 
   validated <- validate_era5_inputs(dataset_type, variables, start_date, end_date)
 
-  # The time-series endpoint gives the data for a point directly. It supports
-  # only hourly single-level data. All other requests use the gridded path below.
-  if (is.na(x = use_timeseries_api)) {
-    use_timeseries_api <- identical(x = validated$dataset_type, y = "single") &&
-      identical(x = frequency, y = "hourly")
-  }
+  # hourly single-level data of one cell; monthly data come from monthly means
+  supported <- identical(x = validated$dataset_type, y = "single") &&
+    frequency %in% c("hourly", "daily", "weekly")
+  if (is.na(x = use_timeseries_api)) use_timeseries_api <- supported
   if (isTRUE(x = use_timeseries_api)) {
-    if (!identical(x = validated$dataset_type, y = "single") ||
-      !identical(x = frequency, y = "hourly")) {
-      stop("use_timeseries_api is applicable only with dataset_type = 'single' and frequency = 'hourly'")
+    if (!supported) {
+      stop("use_timeseries_api needs dataset_type = 'single' and an hourly, daily or weekly frequency")
     }
     message("The package uses the CDS time-series endpoint")
+    shift <- .needs_shift("hourly", frequency, variables)
     timeseries_data <- tryCatch(
-      download_era5_timeseries(
-        variables = variables,
-        start_date = validated$start_dt,
-        end_date = validated$end_dt,
-        lat = lat, lon = lon,
-        output_dir = output_dir,
-        verbose = verbose
-      ),
+      .to_period_start(.era5_point_series(
+        variables, validated$start_dt, validated$end_dt + shift, lat, lon,
+        use_cache = use_cache, output_dir = output_dir, verbose = verbose
+      ), validated$start_dt, validated$end_dt, shift),
       error = function(e) {
+        if (inherits(e, "cds_auth_error")) stop(e)
         if (.is_cds_auth_error(conditionMessage(e))) {
           .stop_cds_auth_failed()
         }
@@ -605,80 +580,67 @@ era5ify_point <- function(request_id, variables, start_date, end_date, lat, lon,
       }
     )
     if (!is.null(x = timeseries_data)) {
-      return(era5_grid_output(timeseries_data, "hourly", convert_units))
+      return(era5_grid_output(timeseries_data, frequency, convert_units, accumulation))
     }
   }
-
-  # CDS aligns the output grid to the corner of the area, so snap the area to
-  # the 0.25 degree grid: the nearest cell is then a true ERA5 grid point.
-  buffer <- 0.5
-  area <- c(
-    min(ceiling((lat + buffer) * 4) / 4, 90), max(floor((lon - buffer) * 4) / 4, -180),
-    max(floor((lat - buffer) * 4) / 4, -90), min(ceiling((lon + buffer) * 4) / 4, 180)
-  )
 
   message("The ERA5 data download for the point location starts")
   message(sprintf(fmt = "Request ID: %s", request_id))
   message(sprintf(fmt = "Target point: (%s, %s)", lat, lon))
 
-  chunks <- create_temporal_chunks(validated$start_dt, validated$end_dt, frequency,
-    n_variables = length(x = variables)
+  result <- download_era5_data(
+    validated$dataset_type, variables, validated$start_dt, validated$end_dt,
+    .point_area(lat, lon), 0.25, frequency, output_dir, request_id, pressure_levels,
+    save_raw, use_cache, verbose
   )
-
-  is_single <- validated$dataset_type == "single"
-  download_func <- if (is_single) download_era5_single else download_era5_pressure
-
-  # download_era5_single() has no pressure_levels argument.
-  download_point_chunk <- function(start, end, output_file) {
-    dl_args <- list(
-      variables = variables, start_date = start, end_date = end, area = area,
-      resolution = 0.25, frequency = frequency, output_file = output_file,
-      use_cache = use_cache
-    )
-    if (!is_single) dl_args$pressure_levels <- pressure_levels
-    do.call(download_func, dl_args)
-  }
-
-  if (length(x = chunks) > 1) {
-    all_files <- vapply(seq_along(along.with = chunks), function(i) {
-      download_point_chunk(
-        chunks[[i]]$start, chunks[[i]]$end,
-        file.path(output_dir, sprintf(
-          "%s_point_chunk%d_%s.nc",
-          request_id, i, format(Sys.Date(), "%Y%m%d")
-        ))
-      )
-    }, character(1))
-
-    combined_data <- combine_netcdf_files(all_files, verbose = verbose)
-
-    split_data <- split(combined_data, list(combined_data$datetime, combined_data$variable))
-    nearest_list <- lapply(split_data, function(group) {
-      if (nrow(x = group) == 0) {
-        return(NULL)
-      }
-      group[which.min(x = sqrt((group$latitude - lat)^2 + (group$longitude - lon)^2)), , drop = FALSE]
-    })
-
-    processed_data <- do.call(rbind, Filter(Negate(is.null), nearest_list))
-    rownames(processed_data) <- NULL
-    if (!save_raw) unlink(all_files)
-  } else {
-    downloaded_file <- download_point_chunk(
-      validated$start_dt, validated$end_dt,
-      file.path(output_dir, sprintf(
-        "%s_point_%s_%s.nc",
-        request_id, validated$dataset_type, format(Sys.Date(), "%Y%m%d")
-      ))
-    )
-
-    processed_data <- extract_point_data(downloaded_file, lat, lon)
-    if (!save_raw && file.exists(downloaded_file)) unlink(downloaded_file)
-  }
-
-  processed_data <- era5_grid_output(processed_data, frequency, convert_units)
+  processed_data <- .nearest_cell(result$data, lat, lon)
+  processed_data <- era5_grid_output(processed_data, frequency, convert_units, accumulation)
 
   message("The package processed all the data.")
   message(sprintf(fmt = "Final dataset: %s data points", nrow(x = processed_data)))
   processed_data
+}
+
+# The 2 x 2 cells of the 0.25 degree grid around a point, as Python's era5ify_point()
+.point_area <- function(lat, lon) {
+  s <- min(floor(lat * 4) / 4, 89.75)
+  w <- min(floor(lon * 4) / 4, 179.75)
+  c(s + 0.25, w, s, w + 0.25)
+}
+
+# rows of the cell nearest to (lat, lon); a tie goes to the lowest latitude, then longitude
+.nearest_cell <- function(data, lat, lon) {
+  cells <- unique(data[c("latitude", "longitude")])
+  cells <- cells[order(cells$latitude, cells$longitude), , drop = FALSE]
+  best <- cells[which.min((cells$latitude - lat)^2 + (cells$longitude - lon)^2), ]
+  message(sprintf(fmt = "Point extraction: nearest grid point at (%s, %s)", best$latitude, best$longitude))
+  out <- data[data$latitude == best$latitude & data$longitude == best$longitude, , drop = FALSE]
+  rownames(out) <- NULL
+  out
+}
+
+# unconverted, so one entry serves both convert_units settings; shared with Python
+.era5_point_series <- function(variables, start_dt, end_dt, lat, lon, use_cache = TRUE,
+                               output_dir = tempdir(), verbose = FALSE) {
+  key <- .source_cache_key(list(
+    source = "era5", kind = "timeseries", variables = sort(variables, method = "radix"),
+    start = format(as.Date(start_dt), "%Y-%m-%d"), end = format(as.Date(end_dt), "%Y-%m-%d"),
+    latitude = lat, longitude = lon
+  ))
+  if (isTRUE(use_cache)) {
+    cached <- .load_cached_frame(key)
+    if (!is.null(cached)) {
+      message("The package uses the cached ERA5 time series")
+      return(cached)
+    }
+  }
+  series <- era5_grid_output(
+    download_era5_timeseries(variables, start_dt, end_dt, lat, lon,
+      output_dir = output_dir, verbose = verbose
+    ),
+    "hourly",
+    convert_units = FALSE
+  )
+  if (isTRUE(use_cache)) .save_cached_frame(key, series)
+  series
 }

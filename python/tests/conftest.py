@@ -11,6 +11,12 @@ import pytest
 from varunayan.core import ProcessingParams
 
 
+@pytest.fixture(autouse=True)
+def isolated_cache(tmp_path, monkeypatch):
+    """Each test gets an empty cache, never the user's."""
+    monkeypatch.setenv("VARUNAYAN_CACHE_DIR", str(tmp_path / "varunayan_cache"))
+
+
 @pytest.fixture
 def temp_dir():
     """Create and cleanup a temporary directory"""

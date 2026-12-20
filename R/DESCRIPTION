@@ -1,7 +1,7 @@
 Type: Package
 Package: varunayan
-Title: Download and Process 'ERA5', IMD, 'HadEX3' and 'CRU TS' Data
-Version: 0.4.0
+Title: Download and Process 'ERA5', 'CMIP6', IMD and Other Climate Data
+Version: 0.5.0
 Authors@R: c(
     person("Saket", "Choudhary", , "saketc@iitb.ac.in", role = c("aut", "cre", "cph"),
            comment = c(ORCID = "0000-0001-5202-7633")),
@@ -17,8 +17,12 @@ Description: Download climate data for a bounding box, polygon or point and
     <https://cds.climate.copernicus.eu/>, India Meteorological Department
     (IMD) gridded rainfall and temperature (Pai et al. (2014)
     <doi:10.54302/mausam.v65i1.851>), 'HadEX3' climate extremes (Dunn et al.
-    (2020) <doi:10.1029/2019JD032263>) and 'CRU TS' (Harris et al. (2020)
-    <doi:10.1038/s41597-020-0453-3>). Computes heat stress indices,
+    (2020) <doi:10.1029/2019JD032263>), 'CRU TS' (Harris et al. (2020)
+    <doi:10.1038/s41597-020-0453-3>), 'CMIP6' climate projections (Eyring et
+    al. (2016) <doi:10.5194/gmd-9-1937-2016>) from the Climate Data Store,
+    'NEX-GDDP-CMIP6' downscaled projections (Thrasher et al. (2022)
+    <doi:10.1038/s41597-022-01393-4>) and 'MODIS' vegetation indices (Didan
+    (2021) <doi:10.5067/MODIS/MOD13Q1.061>). Computes heat stress indices,
     including wet-bulb globe temperature (Liljegren et al. (2008)
     <doi:10.1080/15459620802310770>) and the Universal Thermal Climate Index
     (Bröde et al. (2012) <doi:10.1007/s00484-011-0454-1>), and heatwave
@@ -31,6 +35,7 @@ BugReports: https://github.com/saketlab/varunayan/issues
 Depends:
     R (>= 4.1.0)
 Imports:
+    curl,
     data.table,
     digest,
     dplyr,
@@ -49,6 +54,7 @@ Imports:
     utils,
     parallel
 Suggests:
+    arrow,
     ggplot2,
     ggpubr,
     gridExtra,
@@ -65,7 +71,7 @@ Suggests:
     withr (>= 2.5.0)
 VignetteBuilder:
     knitr
-Config/roxygen2/version: 8.1.1
+Config/roxygen2/version: 8.1.2
 Config/testthat/edition: 3
 Copyright: See file inst/COPYRIGHTS
 Encoding: UTF-8

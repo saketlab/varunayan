@@ -46,3 +46,27 @@ Main processing functions for downloading and processing ERA5 data.
 .. autofunction:: varunayan.get_current_weather
 
 .. autofunction:: varunayan.get_location
+
+.. autofunction:: varunayan.modis_ndvi_point
+
+.. autofunction:: varunayan.modis_ndvi_bbox
+
+.. autofunction:: varunayan.modis_ndvi_geojson
+Cache and export
+----------------
+
+Downloads are cached under one directory per source. The R package uses the
+same directory and file formats, so a download made in one language is reused
+by the other. ``VARUNAYAN_CACHE_DIR`` sets the directory for both.
+
+.. autofunction:: varunayan.get_cache_dir
+
+.. autofunction:: varunayan.list_cache
+
+.. autofunction:: varunayan.cache_stats
+
+.. autofunction:: varunayan.clear_cache
+
+.. autofunction:: varunayan.show_cache_info
+
+.. autofunction:: varunayan.export_parquet

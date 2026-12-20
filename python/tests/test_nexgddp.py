@@ -17,9 +17,12 @@ from varunayan import (
     list_nexgddp_models,
     list_nexgddp_scenarios,
     list_nexgddp_variables,
+    nexgddp_bbox,
+    nexgddp_geojson,
+    nexgddp_heat_stress,
+    nexgddp_point,
 )
 from varunayan import nexgddp as nx
-from varunayan import nexgddp_bbox, nexgddp_geojson, nexgddp_heat_stress, nexgddp_point
 
 
 def _write_synthetic_nexgddp_nc(
@@ -32,7 +35,7 @@ def _write_synthetic_nexgddp_nc(
     lats: np.ndarray | None = None,
     lons: np.ndarray | None = None,
 ) -> Path:
-    """Create a realistic synthetic annual NEX-GDDP-CMIP6 NetCDF4 file (0..360 lon)."""
+    """Synthetic annual NEX-GDDP-CMIP6 NetCDF4 file (0..360 lon)."""
     if lats is None:
         lats = np.array(
             [18.125, 18.375, 18.625, 18.875, 19.125, 19.375], dtype=np.float64
@@ -57,12 +60,10 @@ def _write_synthetic_nexgddp_nc(
         lonv[:] = lons
 
         dv = ds.createVariable(variable, "f4", ("time", "lat", "lon"), fill_value=1e20)
-        # Small deterministic spatial + temporal gradient
         t_off = np.arange(n_days, dtype=np.float32)[:, None, None] * 0.01
         lat_off = np.arange(len(lats), dtype=np.float32)[None, :, None] * 0.1
         lon_off = np.arange(len(lons), dtype=np.float32)[None, None, :] * 0.05
         arr = np.float32(base_val) + t_off + lat_off + lon_off
-        # Insert one ocean missing cell
         arr[:, 0, 0] = 1e20
         dv[:] = arr
     return path
@@ -254,7 +255,6 @@ class TestExtractionAndSpatialWrappers:
             )
         assert set(df_c["month"].unique()) == {5}
         assert len(df_c["day"].unique()) == 31
-        # Missing ocean cell (18.125, 72.125) was filtered out
         assert not ((df_c["latitude"] == 18.125) & (df_c["longitude"] == 72.125)).any()
         assert np.allclose(
             df_k["value"].to_numpy() - df_c["value"].to_numpy(), 273.15, atol=1e-4
@@ -280,7 +280,7 @@ class TestExtractionAndSpatialWrappers:
                 72.0,
                 True,
             )
-        # 360-day calendar has 30 days in February!
+        # the 360-day calendar has 30 days in February
         assert len(df["day"].unique()) == 30
         assert "2050-02-30" in set(df["date"])
         assert df["value"].min() > 8.0  # 0.0001 * 86400 = 8.64 mm/day
@@ -390,7 +390,6 @@ class TestExtractionAndSpatialWrappers:
                 df_daily[["latitude", "longitude"]].drop_duplicates()
             )
 
-            # Point selects single nearest grid cell
             df_pt = nexgddp_point(
                 "tas",
                 "ssp245",
@@ -406,7 +405,6 @@ class TestExtractionAndSpatialWrappers:
             assert df_pt["latitude"].iloc[0] == 19.125
             assert df_pt["longitude"].iloc[0] == 72.875
 
-            # GeoJSON polygon filter
             gj_path = tmp_path / "box.geojson"
             gj_path.write_text(
                 json.dumps(
@@ -497,7 +495,6 @@ class TestHeatStressIntegration:
         ):
             assert col in hs_nosol.columns
         assert "solar_radiation" in hs_sol.columns
-        # Outdoor solar load increases UTCI
         assert (hs_sol["utci"] > hs_nosol["utci"]).all()
         # Wet bulb is physically below dry bulb
         assert (hs_nosol["wet_bulb"] < hs_nosol["temp_c"]).all()
@@ -519,3 +516,87 @@ class TestHeatStressIntegration:
         missing_rh["value"] = 33.0
         with pytest.raises(ValueError, match="tas.*hurs"):
             nexgddp_heat_stress(data=missing_rh)
+
+
+def test_aggregate_frequency_accumulation() -> None:
+    from varunayan.nexgddp import _aggregate_frequency
+
+    days = pd.date_range("2050-01-01", "2050-01-31")
+    rows = [
+        {
+            "date": d.strftime("%Y-%m-%d"),
+            "year": d.year,
+            "month": d.month,
+            "day": d.day,
+            "latitude": 18.125,
+            "longitude": 72.125,
+            "model": "ACCESS-CM2",
+            "scenario": "ssp245",
+            "variable": var,
+            "value": val,
+        }
+        for d in days
+        for var, val in (("pr", 2.0), ("tas", 30.0))
+    ]
+    df = pd.DataFrame(rows)
+
+    def by_var(out: pd.DataFrame) -> dict:
+        return dict(zip(out["variable"], out["value"]))
+
+    assert by_var(_aggregate_frequency(df, "monthly")) == {"pr": 62.0, "tas": 30.0}
+    assert by_var(_aggregate_frequency(df, "monthly", "daily_mean")) == {
+        "pr": 2.0,
+        "tas": 30.0,
+    }
+    # unconverted pr is a rate, so never summed
+    assert by_var(_aggregate_frequency(df, "yearly", convert_units=False))["pr"] == 2.0
+
+
+def _year_frame(n_days):
+    dates = pd.date_range("2010-01-01", periods=n_days).strftime("%Y-%m-%d")
+    return pd.DataFrame(
+        {"date": dates, "year": 2010, "month": 1, "day": 1, "value": 1.0}
+    )
+
+
+def test_truncated_year_is_retried_and_never_cached():
+    from varunayan import cache, nexgddp
+
+    args = dict(
+        model="ACCESS-CM2",
+        scenario="historical",
+        variable="pr",
+        year=2010,
+        months=list(range(1, 13)),
+        north=19.5,
+        south=18.5,
+        east=73.5,
+        west=72.5,
+        version="latest",
+        convert_units=True,
+        use_cache=True,
+        timeout=5,
+        retry_attempts=1,
+    )
+    with (
+        patch.object(nexgddp, "_resolve_s3_key", return_value=("k.nc", "v2.0")),
+        patch.object(nexgddp, "_try_fsspec_h5netcdf", return_value=_year_frame(1)),
+        patch.object(
+            nexgddp, "_try_nccs_ncss_subset", return_value=_year_frame(365)
+        ) as ncss,
+    ):
+        assert len(nexgddp._fetch_single_year(**args)) == 365
+    ncss.assert_called_once()
+    assert cache.cache_stats()["nexgddp_files"] == 1
+
+    with (
+        patch.object(nexgddp, "_resolve_s3_key", return_value=("k.nc", "v2.0")),
+        patch.object(nexgddp, "_try_fsspec_h5netcdf", return_value=_year_frame(1)),
+        patch.object(nexgddp, "_try_nccs_ncss_subset", return_value=_year_frame(1)),
+        patch.object(nexgddp, "_download_file_parallel_ranges"),
+        patch.object(nexgddp.netCDF4, "Dataset"),
+        patch.object(nexgddp, "_extract_from_nc_dataset", return_value=_year_frame(1)),
+        pytest.warns(UserWarning, match="has 1 days; it is not cached"),
+    ):
+        nexgddp._fetch_single_year(**{**args, "year": 2011})
+    assert cache.cache_stats()["nexgddp_files"] == 1

@@ -28,8 +28,8 @@ CI runs these checks. Run them before you open a pull request:
 
 .. code-block:: bash
 
-   black varunayan tests && isort varunayan tests   # format (line length 88)
-   flake8 varunayan tests                           # lint
+   ruff format varunayan tests                      # format (line length 88)
+   ruff check --fix varunayan tests                 # lint and sort imports
    mypy varunayan/                                  # type check
 
 mypy is strict: all functions must have full type hints.

@@ -7,12 +7,13 @@
 combine_netcdf_files(netcdf_files, verbose = FALSE)
 }
 \arguments{
-\item{netcdf_files}{Character vector of NetCDF file paths}
+\item{netcdf_files}{Character vector of NetCDF file paths, or a list of
+data.frames already read from them}
 
 \item{verbose}{Logical. If TRUE, the function prints progress messages}
 }
 \value{
-data.frame with combined data from all files
+data.frame with combined data from all files, without duplicate rows
 }
 \description{
 Combine NetCDF files into one data.frame

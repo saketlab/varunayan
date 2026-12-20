@@ -44,12 +44,20 @@ test_that("process_netcdf_to_dataframe reads legacy layout (time, hours since 19
   expect_equal(sort(unique(as.Date(df$datetime))), as.Date(times))
 })
 
-test_that("process_netcdf_to_dataframe handles a degenerate pressure_level dim", {
+test_that("process_netcdf_to_dataframe keeps the pressure_level dim", {
   f <- withr::local_tempfile(fileext = ".nc")
   era5_make_nc(f, vars = list(t = era5_default_value), plevel = 850)
   df <- suppressMessages(process_netcdf_to_dataframe(f))
   expect_equal(nrow(df), 12)
   expect_equal(unique(df$variable), "t")
+  expect_equal(unique(df$pressure_level), 850)
+
+  era5_make_nc(f, vars = list(t = era5_default_value), plevel = c(500, 850))
+  df <- suppressMessages(process_netcdf_to_dataframe(f))
+  expect_equal(nrow(df), 24)
+  expect_equal(unique(df$variable), "t")
+  one <- df[df$latitude == 20 & df$longitude == 77 & df$datetime == min(df$datetime), ]
+  expect_equal(one$value[order(one$pressure_level)], era5_default_value(77, 20, 1) + 0:1)
 })
 
 test_that("process_netcdf_to_dataframe drops rows with missing values", {
@@ -171,18 +179,6 @@ test_that(".parse_nc_time falls back to sequential dates with a warning", {
   )
 })
 
-test_that("filter_netcdf_by_bbox keeps only points inside the box", {
-  f <- withr::local_tempfile(fileext = ".nc")
-  era5_make_nc(f)
-  df <- suppressMessages(filter_netcdf_by_bbox(f, north = 20, south = 19.9, east = 77.3, west = 77))
-  expect_equal(nrow(df), 4) # 2 lons x 1 lat x 2 times
-  expect_true(all(df$latitude == 20))
-  expect_setequal(unique(df$longitude), c(77, 77.25))
-
-  none <- suppressMessages(filter_netcdf_by_bbox(f, north = 10, south = 5, east = 10, west = 5))
-  expect_equal(nrow(none), 0)
-})
-
 test_that("filter_dataframe_by_geojson keeps points inside the polygon", {
   f <- withr::local_tempfile(fileext = ".nc")
   era5_make_nc(f)
@@ -217,24 +213,14 @@ test_that("geojson filters error when the file is missing", {
     suppressMessages(filter_dataframe_by_geojson(data.frame(latitude = 1, longitude = 1), missing)),
     "Cannot find the GeoJSON file"
   )
-  expect_error(filter_netcdf_by_geojson("x.nc", missing), "Cannot find the GeoJSON file")
 })
 
-test_that("filter_netcdf_by_geojson composes reading and filtering", {
+test_that(".nearest_cell returns the nearest grid cell time series", {
   f <- withr::local_tempfile(fileext = ".nc")
   era5_make_nc(f)
-  gj <- era5_make_geojson(76.9, 77.1, 19.6, 20.1)
-  on.exit(unlink(gj), add = TRUE)
-  out <- suppressMessages(filter_netcdf_by_geojson(f, gj))
-  expect_equal(nrow(out), 4) # lon 77, both lats, 2 times
-  expect_true(all(out$longitude == 77))
-})
-
-test_that("extract_point_data returns the nearest grid cell time series", {
-  f <- withr::local_tempfile(fileext = ".nc")
-  era5_make_nc(f)
+  df <- suppressMessages(process_netcdf_to_dataframe(f))
   suppressMessages(expect_message(
-    pt <- extract_point_data(f, target_lat = 19.8, target_lon = 77.4),
+    pt <- .nearest_cell(df, 19.8, 77.4),
     "nearest grid point at \\(19.75, 77.5\\)"
   ))
   expect_equal(nrow(pt), 2)
@@ -303,24 +289,72 @@ test_that("aggregate_by_frequency ignores NA when averaging", {
   expect_equal(out$value[out$longitude == 77], 3)
 })
 
-test_that("create_temporal_chunks returns a single chunk for short ranges", {
-  ch <- create_temporal_chunks("2023-01-01", "2023-01-31", "daily")
-  expect_length(ch, 1)
-  expect_equal(ch[[1]]$start, as.Date("2023-01-01"))
-  expect_equal(ch[[1]]$end, as.Date("2023-01-31"))
+test_that(".era5_chunks requests only the months asked for, as Python", {
+  ch <- .era5_chunks(
+    "2020-07-10", "2023-02-15", "yearly",
+    c("2m_temperature", "maximum_2m_temperature_since_previous_post_processing")
+  )
+  spans <- vapply(ch, function(x) paste(substr(x$variables[1], 1, 2), x$product, x$shift, x$start, x$end), "")
+  # the same chunks as Python's _era5_chunks()
+  expect_equal(spans[1:4], c(
+    "2m monthly FALSE 2020-07-10 2020-12-31", "2m monthly FALSE 2021-01-01 2022-12-31",
+    "2m monthly FALSE 2023-01-01 2023-02-15", "ma hourly TRUE 2020-07-10 2021-07-10"
+  ))
+  expect_length(ch, 6)
+  expect_equal(ch[[6]]$end, as.Date("2023-02-15"))
 })
 
-test_that("create_temporal_chunks splits long ranges contiguously", {
-  expect_message(
-    ch <- create_temporal_chunks("2023-01-01", "2023-03-15", "daily", max_days_per_chunk = 30),
-    "process the range in 3 chunks"
+test_that(".era5_chunks takes daily statistics a year at a time, as Python", {
+  ch <- .era5_chunks(
+    "2020-12-30", "2021-01-02", "weekly",
+    c("total_precipitation", "2m_temperature", "maximum_2m_temperature_since_previous_post_processing")
   )
-  expect_length(ch, 3)
-  starts <- do.call(c, lapply(ch, `[[`, "start"))
-  ends <- do.call(c, lapply(ch, `[[`, "end"))
-  expect_equal(starts, as.Date(c("2023-01-01", "2023-01-31", "2023-03-02")))
-  expect_equal(ends, as.Date(c("2023-01-30", "2023-03-01", "2023-03-15")))
-  expect_equal(sum(as.numeric(ends - starts) + 1), 74)
+  spans <- vapply(ch, function(x) paste(x$statistic, paste(x$variables, collapse = "+"), x$start, x$end), "")
+  expect_equal(spans, c(
+    "daily_maximum maximum_2m_temperature_since_previous_post_processing 2020-12-30 2020-12-31",
+    "daily_maximum maximum_2m_temperature_since_previous_post_processing 2021-01-01 2021-01-02",
+    "daily_mean 2m_temperature 2020-12-30 2020-12-31",
+    "daily_mean 2m_temperature 2021-01-01 2021-01-02",
+    "daily_sum total_precipitation 2020-12-30 2020-12-31",
+    "daily_sum total_precipitation 2021-01-01 2021-01-02"
+  ))
+  expect_false(any(vapply(ch, `[[`, NA, "shift")))
+
+  # off the native grid, hourly data with the hour before each day
+  hourly <- .era5_chunks("2023-01-01", "2023-01-31", "daily", c("2m_temperature", "tp"), resolution = 0.5)
+  expect_length(hourly, 1)
+  expect_equal(hourly[[1]]$product, "hourly")
+  expect_true(hourly[[1]]$shift)
+  expect_false(.era5_chunks("2023-01-01", "2023-01-31", "daily", "2m_temperature", resolution = 0.5)[[1]]$shift)
+  expect_false(.era5_chunks("2023-01-01", "2023-01-31", "hourly", "tp")[[1]]$shift)
+})
+
+test_that(".to_period_start gives 00:00 to the day before, as ECMWF", {
+  hours <- as.POSIXct("2023-07-10", tz = "UTC") + 3600 * 0:48
+  df <- rbind(
+    data.frame(datetime = hours, latitude = 0, longitude = 0, variable = "tp", value = 1),
+    data.frame(datetime = hours, latitude = 0, longitude = 0, variable = "t2m", value = 300)
+  )
+  out <- .to_period_start(df, "2023-07-10", "2023-07-10")
+  # 01:00 to 00:00 of the next day for tp, 00:00 to 23:00 for t2m
+  expect_equal(sum(out$variable == "tp"), 24)
+  expect_equal(range(out$datetime[out$variable == "tp"]), as.POSIXct(c("2023-07-10 00:00", "2023-07-10 23:00"), tz = "UTC"))
+  expect_equal(sum(out$variable == "t2m"), 24)
+  expect_equal(nrow(.to_period_start(df, "2023-07-10", "2023-07-10", shift = FALSE)), 48)
+})
+
+test_that(".split_chunk keeps whole years and months, as Python", {
+  d <- as.Date
+  expect_equal(
+    .split_chunk(d("2001-01-01"), d("2010-12-31"), TRUE, 0),
+    list(d(c("2001-01-01", "2005-12-31")), d(c("2006-01-01", "2010-12-31")))
+  )
+  expect_equal(
+    .split_chunk(d("2001-03-01"), d("2001-04-30"), TRUE, 0),
+    list(d(c("2001-03-01", "2001-03-31")), d(c("2001-04-01", "2001-04-30")))
+  )
+  expect_error(.split_chunk(d("2001-03-01"), d("2001-03-31"), TRUE, 0), "Cannot divide")
+  expect_error(.split_chunk(d("2001-03-01"), d("2001-03-20"), FALSE, 0), "still too large")
 })
 
 test_that("combine_netcdf_files merges, de-duplicates and orders", {
@@ -373,4 +407,21 @@ test_that("aggregate_by_frequency returns NA for all-NA groups without warning",
   )
   expect_no_warning(out <- aggregate_by_frequency(df, "daily"))
   expect_true(is.na(out$value))
+})
+
+test_that("months of extremes match the hourly result", {
+  times <- seq(as.POSIXct("2020-01-30", tz = "UTC"), as.POSIXct("2020-03-02 23:00", tz = "UTC"), by = "hour")
+  hourly <- expand.grid(
+    datetime = times, latitude = 10, longitude = c(70, 70.25), variable = c("mx2t", "mn2t"),
+    stringsAsFactors = FALSE
+  )
+  hourly$value <- 290 + sin(seq_len(nrow(hourly))) * 10
+  hourly$value[1:5] <- NA
+  months <- .to_months(hourly)
+  expect_equal(nrow(months), 12)
+  for (frequency in c("monthly", "yearly")) {
+    expect_equal(era5_grid_output(months, frequency), era5_grid_output(hourly, frequency))
+  }
+  hourly$variable <- "t2m"
+  expect_identical(.to_months(hourly), hourly)
 })

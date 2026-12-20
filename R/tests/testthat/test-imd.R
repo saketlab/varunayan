@@ -260,10 +260,10 @@ test_that("aggregate_imd_by_frequency averages temperature and handles yearly", 
   mo <- suppressMessages(aggregate_imd_by_frequency(df, "monthly"))
   expect_equal(mo$temperature, c(30, 40, 15))
 
-  # unknown frequency falls back to monthly grouping
-  other <- suppressMessages(aggregate_imd_by_frequency(df, "weekly"))
-  expect_equal(other$temperature, mo$temperature)
-  expect_equal(other$date, mo$date)
+  # 2023-01-01 is a Sunday, so it ends the week that began 2022-12-26
+  wk <- suppressMessages(aggregate_imd_by_frequency(df, "weekly"))
+  expect_equal(wk$date, as.Date(c("2022-05-30", "2022-06-27", "2022-12-26", "2023-01-02")))
+  expect_equal(wk$temperature, c(30, 40, 10, 20))
 
   expect_identical(aggregate_imd_by_frequency(df, "DAILY"), df)
 })
@@ -431,7 +431,8 @@ test_that("download_imd_rainfall downloads, caches, then reuses cache", {
   expect_equal(calls, "2023 RF25.php RF25")
   expect_equal(files, file.path(out_dir, "imd_rainfall_0.25_2023.nc"))
   expect_true(file.exists(files))
-  expect_equal(length(list.files(cache, pattern = "^imd_20230101_20231231_.*\\.nc$")), 1L)
+  # the file name Python uses, so both packages share it
+  expect_true(file.exists(file.path(cache, "imd", "rainfall_0.25_2023.nc")))
 
   # Second call: served from cache, no download
   unlink(files)
@@ -501,7 +502,7 @@ test_that("download_imd_temperature downloads, caches and reuses cache", {
   files <- suppressMessages(download_imd_temperature(2023, 2023, var_type = "tmin", output_dir = out_dir))
   expect_equal(calls, "mintemp.php")
   expect_equal(basename(files), "imd_tmin_1.0_2023.grd")
-  expect_equal(length(list.files(cache, pattern = "\\.grd$")), 1L)
+  expect_true(file.exists(file.path(cache, "imd", "tmin_1.0_2023.grd")))
 
   files2 <- imd_fx_expect_msg(
     download_imd_temperature(2023, 2023, var_type = "tmin", output_dir = out_dir),
@@ -673,4 +674,23 @@ test_that("imd_temperature_geojson daily end-to-end", {
     suppressMessages(imd_temperature_geojson("tg", 2023, 2023, gj, output_dir = out_dir)),
     "All file downloads failed"
   )
+})
+
+test_that("deleting raw downloads keeps the shared cache entries", {
+  imd_fx_local_cache()
+  cached <- file.path(.source_cache_dir("imd"), "rainfall_0.25_2023.nc")
+  outside <- tempfile(fileext = ".nc")
+  file.create(cached, outside)
+  .drop_downloads(c(cached, outside))
+  expect_true(file.exists(cached))
+  expect_false(file.exists(outside))
+})
+
+test_that("weekly IMD aggregation uses Monday-start weeks across years", {
+  dates <- as.Date(c("2022-12-26", "2023-01-01", "2023-01-02", "2023-12-31"))
+  imd <- data.frame(date = dates, latitude = 19, longitude = 73, rainfall = c(1, 2, 4, 8))
+  out <- suppressMessages(aggregate_imd_by_frequency(imd, "weekly"))
+  expect_equal(out$date, as.Date(c("2022-12-26", "2023-01-02", "2023-12-25")))
+  expect_equal(out$rainfall, c(3, 4, 8))
+  expect_error(aggregate_imd_by_frequency(imd, "fortnightly"), "Unknown frequency")
 })

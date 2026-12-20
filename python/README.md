@@ -4,7 +4,7 @@
   <img src="https://raw.githubusercontent.com/saketlab/varunayan/main/python/docs/_static/varunayan_logo.png" alt="Varunayan Logo" width="200"/>
 </p>
 
-Python package for downloading and processing climate data from ERA5, IMD, HadEX3, and CRU TS. Includes heat stress index calculations (UTCI, WBGT, Heat Index, Humidex) and country-level temperature aggregation.
+Python package for downloading and processing climate data from ERA5, CMIP6, NEX-GDDP-CMIP6, IMD, HadEX3, CRU TS and MODIS. Includes heat stress index calculations (UTCI, WBGT, Heat Index, Humidex) and country-level temperature aggregation.
 
 Also available in R: [varunayan for R](https://varunayan.saketlab.org/R/)
 
@@ -16,6 +16,9 @@ Also available in R: [varunayan for R](https://varunayan.saketlab.org/R/)
 | [IMD](https://www.imdpune.gov.in/) | Rainfall, Tmax, Tmin | 0.25/1.0 deg, daily | 1901-present, India |
 | [HadEX3](https://www.metoffice.gov.uk/hadobs/hadex3/) | 29 ETCCDI climate extremes | 1.25x1.875 deg, annual/monthly | 1901-2018, global |
 | [CRU TS v4.07](https://crudata.uea.ac.uk/cru/data/hrg/) | tmp, tmx, tmn, pre, vap, cld, wet, frs, dtr, pet | 0.5 deg, monthly | 1901-2022, land |
+| [CMIP6](https://cds.climate.copernicus.eu/datasets/projections-cmip6) | Temperature, precipitation, wind, humidity and more, from many GCMs | GCM grid, monthly or daily | 1850-2100, global |
+| [NEX-GDDP-CMIP6](https://www.nccs.nasa.gov/services/data-collections/land-based-products/nex-gddp-cmip6) | tas, tasmax, tasmin, pr, hurs, huss, rlds, rsds, sfcWind | 0.25 deg, daily | 1950-2100, global land |
+| [MODIS MOD13Q1/MYD13Q1](https://planetarycomputer.microsoft.com/dataset/modis-13Q1-061) | NDVI, EVI, NDBI | 250 m, 16-day | 2000-present, global land |
 
 ## Installation
 

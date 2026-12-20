@@ -65,32 +65,33 @@
 #' @noRd
 .download_hadex3_file <- function(index, frequency, baseline, output_dir) {
   url <- .hadex3_url(index, frequency, baseline)
-  gz_file <- file.path(output_dir, basename(url))
-  nc_file <- sub("\\.gz$", "", gz_file)
-
   message(sprintf("The function downloads HadEX3 %s (%s) from the Met Office...", index, frequency))
   message(sprintf("URL: %s", url))
+  .download_gz_nc(url, output_dir, sprintf(
+    "HTTP %%d for the download of HadEX3 %s. Make sure that '%s' is a valid index for the '%s' frequency.",
+    index, index, frequency
+  ))
+}
 
+# the decompressed file keeps the server's name, as in Python, so both share it
+.download_gz_nc <- function(url, dir, http_error) {
+  nc_file <- file.path(dir, sub("\\.gz$", "", basename(url)))
+  gz_part <- paste0(nc_file, ".", Sys.getpid(), ".gz.part")
+  nc_part <- paste0(nc_file, ".", Sys.getpid(), ".part")
+  on.exit(unlink(c(gz_part, nc_part)), add = TRUE)
   response <- tryCatch(
-    httr::GET(url, httr::timeout(600), httr::write_disk(gz_file, overwrite = TRUE)),
-    error = function(e) stop("Download failed: ", e$message)
+    httr::GET(url, httr::timeout(600), httr::write_disk(gz_part, overwrite = TRUE)),
+    error = function(e) stop("Download failed: ", e$message, call. = FALSE)
   )
-
   if (httr::status_code(response) != 200) {
-    stop(sprintf(
-      "HTTP %d for the download of HadEX3 %s. Make sure that '%s' is a valid index for the '%s' frequency.",
-      httr::status_code(response), index, index, frequency
-    ))
+    stop(sprintf(http_error, httr::status_code(response)), call. = FALSE)
   }
-
-  if (!file.exists(gz_file) || file.size(gz_file) == 0) {
-    stop("The downloaded file is empty or missing.")
+  if (!file.exists(gz_part) || file.size(gz_part) == 0) {
+    stop("The downloaded file is empty or missing.", call. = FALSE)
   }
-
   message("The function decompresses the file...")
-  .decompress_gz(gz_file, nc_file)
-  unlink(gz_file)
-
+  .decompress_gz(gz_part, nc_part)
+  if (!file.rename(nc_part, nc_file)) stop("Cannot write ", nc_file, call. = FALSE)
   nc_file
 }
 
@@ -297,33 +298,18 @@
 #' Get HadEX3 index data and use the cache
 #' @noRd
 .fetch_hadex3 <- function(index, frequency, baseline, use_cache, output_dir) {
-  cache_key <- .source_cache_key(list(source = "hadex3", index = index, frequency = frequency, baseline = baseline))
-
-  if (use_cache) {
-    cached <- check_cache(cache_key)
-    if (!is.null(cached)) {
-      message(sprintf("The function loads HadEX3 %s (%s) from the cache.", index, frequency))
-      return(readRDS(cached))
-    }
+  dir <- if (use_cache) .source_cache_dir("hadex3") else output_dir
+  nc_file <- file.path(dir, sub("\\.gz$", "", basename(.hadex3_url(index, frequency, baseline))))
+  if (use_cache && file.exists(nc_file)) {
+    message(sprintf("The function loads HadEX3 %s (%s) from the cache.", index, frequency))
+  } else {
+    nc_file <- .download_hadex3_file(index, frequency, baseline, dir)
   }
-
-  nc_file <- .download_hadex3_file(index, frequency, baseline, output_dir)
-  on.exit(unlink(nc_file), add = TRUE)
+  if (!use_cache) on.exit(unlink(nc_file), add = TRUE)
 
   message("The function reads the NetCDF data...")
   data <- .read_hadex3_nc(nc_file, index, frequency)
   message(sprintf("Read %d global grid points.", nrow(data)))
-
-  if (use_cache) {
-    rds_file <- tempfile(fileext = ".rds")
-    saveRDS(data, rds_file)
-    tryCatch(
-      save_to_cache(rds_file, cache_key),
-      error = function(e) warning("Cannot save the HadEX3 data to the cache: ", e$message, call. = FALSE)
-    )
-    unlink(rds_file)
-  }
-
   data
 }
 
@@ -381,10 +367,7 @@ hadex3_bbox <- function(index, start_year, end_year,
   data <- .fetch_hadex3(index, frequency, baseline, use_cache, output_dir)
 
   data <- data[data$year >= start_year & data$year <= end_year, ]
-  data <- data[
-    data$latitude >= south & data$latitude <= north &
-      data$longitude >= west & data$longitude <= east,
-  ]
+  data <- .filter_bbox(data, north, south, east, west)
   rownames(data) <- NULL
 
   message(sprintf("%d data points remain after the filter.", nrow(data)))
@@ -436,13 +419,10 @@ hadex3_geojson <- function(index, start_year, end_year, geojson_file,
   # Apply a coarse bbox filter before the precise polygon test
   region_sf <- sf::st_read(geojson_file, quiet = TRUE)
   bbox <- sf::st_bbox(region_sf)
-  data <- data[
-    data$latitude >= bbox[["ymin"]] & data$latitude <= bbox[["ymax"]] &
-      data$longitude >= bbox[["xmin"]] & data$longitude <= bbox[["xmax"]],
-  ]
+  data <- .filter_bbox(data, bbox[["ymax"]], bbox[["ymin"]], bbox[["xmax"]], bbox[["xmin"]])
 
   if (nrow(data) > 0) {
-    data <- filter_dataframe_by_geojson(data, geojson_file)
+    data <- filter_dataframe_by_geojson(data, region_sf)
   }
 
   rownames(data) <- NULL

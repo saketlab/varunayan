@@ -26,7 +26,7 @@ def extract_download(
     zip_or_file_path: str, extract_dir: Optional[str] = None
 ) -> List[str]:
     """
-    Extract downloaded file. Handles both single NC file and zip files.
+    NetCDF files of a download: a ZIP is extracted, a NetCDF file is returned as is.
 
     Args:
         zip_or_file_path: Path to the downloaded file
@@ -45,19 +45,15 @@ def extract_download(
 
     os.makedirs(extract_dir, exist_ok=True)
 
-    if zip_or_file_path.lower().endswith(".zip"):
+    # CDS can send a ZIP under a .nc name, so look at the content
+    if zipfile.is_zipfile(zip_or_file_path):
         logger.info(f"Extracting zip file: {zip_or_file_path}")
         with zipfile.ZipFile(zip_or_file_path, "r") as zip_ref:
             zip_ref.extractall(extract_dir)
             extracted_files = zip_ref.namelist()
             extracted_files = [os.path.join(extract_dir, f) for f in extracted_files]
     elif zip_or_file_path.lower().endswith(".nc"):
-        logger.info(f"Copying NetCDF file: {zip_or_file_path}")
-        import shutil
-
-        dest_path = os.path.join(extract_dir, os.path.basename(zip_or_file_path))
-        shutil.copy(zip_or_file_path, dest_path)
-        extracted_files = [dest_path]
+        extracted_files = [zip_or_file_path]
     else:
         raise ValueError(f"Unsupported file type: {zip_or_file_path}")
 

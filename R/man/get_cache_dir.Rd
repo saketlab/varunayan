@@ -18,8 +18,10 @@ get_cache_dir(create = TRUE)
 Character string with cache directory path
 }
 \description{
-Defaults to \code{tools::R_user_dir("varunayan", "cache")}. Set the option
-\code{varunayan.cache_dir} to use a different directory.
+The option \code{varunayan.cache_dir}, or else the environment variable
+\code{VARUNAYAN_CACHE_DIR}, sets the directory. The default is
+\code{tools::R_user_dir("varunayan", "cache")}. The Python package uses the same
+default, so downloads made in one language are reused by the other.
 }
 \examples{
 get_cache_dir(create = FALSE)

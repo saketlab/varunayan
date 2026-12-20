@@ -1,3 +1,21 @@
+from ..search_and_desc.single_levels_variables import mean_rates_variables
+
+# not in the monthly-means products, so monthly data of these are hourly; as in R
+MONTHLY_MEANS_UNSUPPORTED = frozenset(
+    {
+        "maximum_2m_temperature_since_previous_post_processing",
+        "minimum_2m_temperature_since_previous_post_processing",
+        "maximum_total_precipitation_rate_since_previous_post_processing",
+        "minimum_total_precipitation_rate_since_previous_post_processing",
+        "10m_wind_gust_since_previous_post_processing",
+        "mx2t",
+        "mn2t",
+        "mxtpr",
+        "mntpr",
+        "fg10",
+    }
+)
+
 # Define variables by aggregation method
 sum_vars = [
     "tp",
@@ -21,9 +39,9 @@ sum_vars = [
     "ttr",
     "top_net_thermal_radiation",
     "ssrd",
-    "surface_solar_radiation_downward",
+    "surface_solar_radiation_downwards",
     "strd",
-    "surface_thermal_radiation_downward",
+    "surface_thermal_radiation_downwards",
     "tisr",
     "toa_incident_solar_radiation",
     "slhf",
@@ -54,14 +72,17 @@ sum_vars = [
     "gravity_wave_dissipation",
     "cdir",
     "clear_sky_direct_solar_radiation",
+    "clear_sky_direct_solar_radiation_at_surface",
     "uvb",
     "downward_uv_radiation",
+    "downward_uv_radiation_at_the_surface",
     "lgws",
     "eastward_gravity_wave_surface_stress",
     "lspf",
     "large_scale_precipitation_fraction",
     "mgws",
     "meridional_gravity_wave_surface_stress",
+    "northward_gravity_wave_surface_stress",
     "ssrc",
     "surface_net_solar_radiation_clear_sky",
     "strc",
@@ -76,6 +97,7 @@ sum_vars = [
     "top_net_thermal_radiation_clear_sky",
     "fdir",
     "total_sky_direct_solar_radiation",
+    "total_sky_direct_solar_radiation_at_surface",
     "vimd",
     "vertically_integrated_moisture_divergence",
 ]
@@ -90,6 +112,9 @@ max_vars = [
     "10m_wind_gust",
     "hmax",
     "maximum_individual_wave_height",
+    "maximum_2m_temperature_since_previous_post_processing",
+    "maximum_total_precipitation_rate_since_previous_post_processing",
+    "10m_wind_gust_since_previous_post_processing",
 ]
 
 # Variables that should use min aggregation
@@ -98,6 +123,8 @@ min_vars = [
     "minimum_2m_temperature",
     "mntpr",
     "minimum_total_precipitation_rate",
+    "minimum_2m_temperature_since_previous_post_processing",
+    "minimum_total_precipitation_rate_since_previous_post_processing",
 ]
 
 # Rate variables that should be averaged when temporally aggregating
@@ -141,7 +168,6 @@ rate_vars = [
     "avg_esrwe",
     "average_snow_evaporation_rate",
     "avg_tsrwe",
-    "average_snowfall_rate",
     "avg_smr",
     "average_snowmelt_rate",
     "avg_ssurfror",
@@ -186,6 +212,10 @@ rate_vars = [
     "average_top_net_shortwave_radiation_flux_clear_sky",
     "avg_vimdf",
     "average_vertically_integrated_moisture_divergence",
+    "avg_csfr",
+    "avg_lssfr",
+    # the names CDS takes in a request
+    *(v["name"] for v in mean_rates_variables),
 ]
 
 # Non-data columns that should be excluded from aggregation
@@ -200,6 +230,13 @@ exclude_cols = {
     "valid_time",
 }
 
+
+# instantaneous rates and maxima
+_INSTANTANEOUS = {
+    "hmax", "maximum_individual_wave_height",
+    "crr", "convective_rain_rate", "lsrr", "large_scale_rain_rate",
+    "csfr", "convective_snowfall_rate", "lssfr", "large_scale_snowfall_rate",
+}  # fmt: skip
 
 _sum_vars_lower = {v.lower() for v in sum_vars}
 _max_vars_lower = {v.lower() for v in max_vars}
@@ -225,6 +262,15 @@ def is_min_var(var_name: str) -> bool:
 def is_rate_var(var_name: str) -> bool:
     """Check if a variable is a rate (should be averaged)."""
     return var_name.lower() in _rate_vars_lower
+
+
+def is_period_var(var_name: str) -> bool:
+    """Whether a value at time t covers the hour before t, as R's .is_period_var().
+
+    Accumulations, mean rates and maxima or minima since the previous
+    post-processing: the 00:00 value belongs to the day before.
+    """
+    return _classify_var(var_name) != "mean" and var_name.lower() not in _INSTANTANEOUS
 
 
 def _classify_var(var_name: str) -> str:

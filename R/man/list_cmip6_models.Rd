@@ -16,7 +16,7 @@ list_cmip6_models(...)
 A data.frame with columns: \code{model}, \code{label}, \code{country}.
 }
 \description{
-Returns all 58 Global Climate Models (GCMs) available in the Copernicus CDS
+Returns the Global Climate Models (GCMs) in the Copernicus CDS
 \code{projections-cmip6} dataset.
 }
 \examples{

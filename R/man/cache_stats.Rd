@@ -7,7 +7,9 @@
 cache_stats()
 }
 \value{
-A list with elements \code{exists} (logical), \code{n_files} and \code{total_size_mb}.
+A list with elements \code{location}, \code{exists} (logical), \code{n_files}, one
+\verb{n_<source>} count per data source, \code{total_size_mb}, \code{oldest_file} and
+\code{newest_file}.
 }
 \description{
 Get cache statistics

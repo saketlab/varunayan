@@ -13,7 +13,7 @@ show_cache_info()
 \item{...}{Arguments for the main function (for use by aliases).}
 }
 \value{
-Invisibly, a data.frame with columns \code{name}, \code{size_mb} and \code{mtime} describing cached files, or \code{NULL} if the cache is empty. Called mainly for its side effect of printing a summary as messages.
+Invisibly, a data.frame with columns \code{name}, \code{source}, \code{size_mb} and \code{mtime} describing cached files, or \code{NULL} if the cache is empty. Called mainly for its side effect of printing a summary as messages.
 }
 \description{
 Show cache contents and statistics

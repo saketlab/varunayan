@@ -14,19 +14,13 @@
 #' @param output_dir Directory for the saved files (default: tempdir()).
 #' @param timeout Number of seconds to wait for the request before the function stops.
 #' @param verbose If TRUE, print detailed progress messages.
-#' @return data.frame with the datetime, latitude, longitude, variable, and value
-#'   columns. The values are in the original ERA5 units.
+#' @return data.frame with the datetime, latitude and longitude (of the grid
+#'   cell), variable, and value columns. The values are in the original ERA5 units.
 #' @keywords internal
 download_era5_timeseries <- function(variables, start_date, end_date, lat, lon,
                                      output_dir = tempdir(), timeout = 1800,
                                      verbose = FALSE) {
-  if (!get_cds_credentials(silent = TRUE)) {
-    stop(
-      "Cannot find the CDS credentials. Do one of these steps:\n",
-      "  1. Create the ~/.cdsapirc file with your API key, or\n",
-      "  2. Run setup_cds_credentials(key = 'your-api-key')"
-    )
-  }
+  .require_cds_credentials()
   key <- wf_get_key()
 
   creds <- read_cdsapirc()
@@ -111,18 +105,20 @@ download_era5_timeseries <- function(variables, start_date, end_date, lat, lon,
 
   time_col <- intersect(x = c("valid_time", "time", "date"), y = names(x = raw))[1]
   value_cols <- setdiff(x = names(x = raw), y = c(time_col, "latitude", "longitude"))
+  # ERA5 starts at 1940-01-01 07:00 UTC; CDS returns empty values for earlier hours
+  raw <- raw[rowSums(!is.na(raw[value_cols])) > 0, , drop = FALSE]
+  # the grid cell's coordinates, as Python keeps them
+  cell_lat <- if ("latitude" %in% names(raw)) raw$latitude else rep(lat, nrow(raw))
+  cell_lon <- if ("longitude" %in% names(raw)) raw$longitude else rep(lon, nrow(raw))
 
-  processed <- do.call(rbind, lapply(value_cols, function(v) {
+  do.call(rbind, lapply(value_cols, function(v) {
     data.frame(
       datetime = as.POSIXct(x = raw[[time_col]], tz = "UTC"),
-      latitude = lat,
-      longitude = lon,
+      latitude = cell_lat,
+      longitude = cell_lon,
       variable = v,
       value = suppressWarnings(as.numeric(x = raw[[v]])),
       stringsAsFactors = FALSE
     )
   }))
-
-  # ERA5 starts at 1940-01-01 07:00 UTC. CDS returns empty values for earlier hours.
-  processed[!is.na(x = processed$value), ]
 }

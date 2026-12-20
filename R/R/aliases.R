@@ -109,6 +109,10 @@ ClearCache <- function(...) clear_cache(...)
 #' @export
 GetCacheDir <- function(...) get_cache_dir(...)
 
+#' @rdname export_parquet
+#' @export
+ExportParquet <- function(...) export_parquet(...)
+
 # Country-level convenience functions
 #' @rdname get_era5_country_temperature
 #' @export
@@ -193,6 +197,19 @@ ListNEXGDDPModels <- function(...) list_nexgddp_models(...)
 #' @rdname list_nexgddp_scenarios
 #' @export
 ListNEXGDDPScenarios <- function(...) list_nexgddp_scenarios(...)
+
+# MODIS vegetation index functions
+#' @rdname modis_ndvi_point
+#' @export
+MODISNDVIPoint <- function(...) modis_ndvi_point(...)
+
+#' @rdname modis_ndvi_bbox
+#' @export
+MODISNDVIBbox <- function(...) modis_ndvi_bbox(...)
+
+#' @rdname modis_ndvi_geojson
+#' @export
+MODISNDVIGeojson <- function(...) modis_ndvi_geojson(...)
 
 # System utilities
 

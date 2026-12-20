@@ -16,6 +16,7 @@ nexgddp_geojson(
   geojson_file,
   months = 1:12,
   frequency = "daily",
+  accumulation = "total",
   version = "latest",
   convert_units = TRUE,
   use_cache = TRUE,
@@ -49,6 +50,9 @@ SSP scenarios).}
 
 \item{frequency}{Temporal aggregation: \code{"daily"} (default), \code{"monthly"}, or
 \code{"yearly"}.}
+
+\item{accumulation}{For monthly or yearly \code{pr}: \code{"total"} (default, mm per
+period) or \code{"daily_mean"} (mm/day). Other variables are averaged.}
 
 \item{version}{Dataset version to resolve: \code{"latest"} (default, selects
 \code{v2.0} where available), \code{"v2.0"}, \code{"v1.2"}, \code{"v1.1"}, or \code{"v1.0"}.}

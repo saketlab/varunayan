@@ -1,22 +1,12 @@
 # Tests for R/core.R. All CDS access is mocked; nothing touches the network.
 
-test_that("estimate_cds_fields counts variables x timesteps x levels", {
-  expect_equal(estimate_cds_fields(2, "2023-01-01", "2023-01-10", "hourly"), 2L * 10L * 24L)
-  expect_equal(estimate_cds_fields(3, "2023-01-01", "2023-01-10", "daily"), 30L)
-  expect_equal(estimate_cds_fields(1, "2023-01-01", "2023-01-01", "daily", 5), 5L)
-  # Nov 2022 .. Feb 2024 = 16 months
-  expect_equal(estimate_cds_fields(2, "2022-11-15", "2024-02-01", "monthly"), 32L)
-  expect_equal(estimate_cds_fields(1, "2023-03-01", "2023-03-31", "monthly", 3L), 3L)
-  expect_type(estimate_cds_fields(1, "2023-01-01", "2023-01-02", "hourly"), "integer")
-})
-
 test_that("compute_optimal_chunk_size respects CDS limits", {
-  # hourly: 120000 %/% (1 * 24) = 5000 days, capped at 3650
-  expect_equal(compute_optimal_chunk_size(1, "hourly"), 3650L)
-  expect_equal(compute_optimal_chunk_size(5, "hourly"), 1000L)
-  expect_equal(compute_optimal_chunk_size(2, "hourly", n_pressure_levels = 10), 250L)
-  expect_equal(compute_optimal_chunk_size(1, "daily"), 3650L)
-  expect_equal(compute_optimal_chunk_size(100, "daily"), 1200L)
+  # hourly: 90% of 120000 %/% (n * 24) days, capped at a year; as Python
+  expect_equal(compute_optimal_chunk_size(1, "hourly"), 366L)
+  expect_equal(compute_optimal_chunk_size(5, "hourly"), 366L)
+  expect_equal(compute_optimal_chunk_size(2, "hourly", n_pressure_levels = 10), 225L)
+  expect_equal(compute_optimal_chunk_size(1, "daily"), 366L)
+  expect_equal(compute_optimal_chunk_size(100, "daily"), 45L)
   # never below one day
   expect_equal(compute_optimal_chunk_size(10000, "hourly"), 1L)
   # monthly: 9000 %/% (n * 12) years, capped to [1, 30]
@@ -132,10 +122,11 @@ test_that("download_era5_data returns a single file when one chunk suffices", {
     "single", "2m_temperature", as.Date("2023-01-01"), as.Date("2023-01-10"),
     c(20, 77, 19.75, 77.5), 0.25, "hourly", d, "req"
   ))
-  expect_named(res, "file")
-  expect_true(file.exists(res$file))
+  expect_named(res, c("data", "files"))
+  expect_equal(nrow(res$data), 6)
   expect_length(log$calls, 1)
-  expect_match(basename(log$calls[[1]]$output_file), "^req_chunk1_\\d{8}\\.nc$")
+  expect_match(basename(log$calls[[1]]$output_file), "^req_chunk1\\.nc$")
+  expect_false(file.exists(res$files))
 })
 
 test_that("download_era5_data auto-chunks and combines multiple files", {
@@ -198,7 +189,7 @@ test_that("download_era5_data splits chunks that CDS reports as too large", {
   expect_equal(ranges, c(
     "2023-01-01 2023-01-29", "2023-01-30 2023-02-13", "2023-02-14 2023-03-01"
   ))
-  expect_match(basename(ok[[3]]$output_file), "^req_chunk1bb_")
+  expect_match(basename(ok[[3]]$output_file), "^req_chunk1bb\\.nc$")
   expect_equal(nrow(res$data), 3 * 6)
 })
 
@@ -219,19 +210,22 @@ test_that("download_era5_data gives up when splitting cannot help", {
   )
 })
 
-test_that("download_era5_data uses year-aligned chunks for monthly data", {
+test_that("download_era5_data requests only the months asked for", {
   d <- era5_tempdir()
   on.exit(unlink(d, recursive = TRUE), add = TRUE)
   log <- new.env()
   local_mocked_bindings(download_era5_single = era5_fake_downloader(log))
 
+  # CDS takes every year x month pair, so partial years are requests of their own
   res <- suppressMessages(download_era5_data(
     "single", "2m_temperature", as.Date("2020-03-01"), as.Date("2021-05-31"),
     NULL, 0.25, "monthly", d, "req"
   ))
-  expect_length(log$calls, 1)
-  expect_equal(log$calls[[1]]$start, as.Date("2020-01-01"))
-  expect_equal(log$calls[[1]]$end, as.Date("2021-12-31"))
+  expect_length(log$calls, 2)
+  expect_equal(log$calls[[1]]$start, as.Date("2020-03-01"))
+  expect_equal(log$calls[[1]]$end, as.Date("2020-12-31"))
+  expect_equal(log$calls[[2]]$start, as.Date("2021-01-01"))
+  expect_equal(log$calls[[2]]$end, as.Date("2021-05-31"))
 
   # Force multi-year chunking
   local_mocked_bindings(compute_optimal_chunk_size = function(...) 2L)
@@ -239,8 +233,8 @@ test_that("download_era5_data uses year-aligned chunks for monthly data", {
     "single", "2m_temperature", as.Date("2015-01-01"), as.Date("2019-12-31"),
     NULL, 0.25, "monthly", d, "req2"
   )))
-  starts <- vapply(log$calls[-1], function(x) format(x$start), character(1))
-  ends <- vapply(log$calls[-1], function(x) format(x$end), character(1))
+  starts <- vapply(log$calls[-(1:2)], function(x) format(x$start), character(1))
+  ends <- vapply(log$calls[-(1:2)], function(x) format(x$end), character(1))
   expect_equal(starts, c("2015-01-01", "2017-01-01", "2019-01-01"))
   expect_equal(ends, c("2016-12-31", "2018-12-31", "2019-12-31"))
 })
@@ -276,7 +270,7 @@ test_that("download_era5_data routes pressure requests", {
     NULL, 0.25, "hourly", d, "req",
     pressure_levels = c("500", "850")
   ))
-  expect_true(file.exists(res$file))
+  expect_equal(nrow(res$data), 6)
   expect_length(log$calls, 1)
 })
 
@@ -474,8 +468,8 @@ test_that("era5ify_point (pressure) returns the nearest cell", {
   expect_true(all(out$latitude == 19.75 & out$longitude == 77.25))
   expect_equal(sort(out$value), 280 + 19.75 + 7.725 + c(1, 2) - 273.15)
   req <- log$requests[[1]]
-  # lat/lon +- 0.5, snapped outward to the 0.25 degree grid
-  expect_equal(req$area, c(20.5, 76.75, 19.25, 78))
+  # the 2 x 2 cells of the 0.25 degree grid around the point
+  expect_equal(req$area, c(20, 77.25, 19.75, 77.5))
   expect_length(list.files(d, pattern = "\\.nc$"), 0)
 })
 
@@ -490,12 +484,14 @@ test_that("era5ify_point (pressure) handles multi-chunk ranges", {
     lat = 20, lon = 77.5, dataset_type = "pressure", pressure_levels = "850",
     frequency = "daily", output_dir = d, use_cache = FALSE, convert_units = FALSE
   ))
-  expect_length(log$calls, 2)
-  expect_equal(log$calls[[2]]$start, as.Date("2010-01-01") + 3650)
-  expect_equal(nrow(out), 2)
+  # daily statistics, a year at a time
+  expect_length(log$calls, 11)
+  starts <- as.Date(sprintf("%d-01-01", 2010:2020))
+  expect_equal(do.call(c, lapply(log$calls, `[[`, "start")), starts)
+  expect_equal(nrow(out), 11)
   expect_true(all(out$latitude == 20 & out$longitude == 77.5))
-  expect_equal(out$value, rep(280 + 20 + 7.75 + 1, 2))
-  expect_equal(as.Date(out$datetime), as.Date("2010-01-01") + c(0, 3650))
+  expect_equal(out$value, rep(280 + 20 + 7.75 + 1, 11))
+  expect_equal(as.Date(out$datetime), starts)
 })
 
 test_that("download_era5_data reports auto-chunking when over the field limit", {
@@ -509,9 +505,9 @@ test_that("download_era5_data reports auto-chunking when over the field limit", 
     NULL, 0.25, "hourly", d, "big",
     verbose = TRUE
   )))
-  expect_true(any(grepl("The package divides it into 3650-day chunks", msgs)))
-  expect_length(log$calls, 2)
-  expect_equal(log$calls[[2]]$start, as.Date("2010-01-01") + 3650)
+  expect_true(any(grepl("The package downloads 14 chunk\\(s\\)", msgs)))
+  expect_length(log$calls, 14)
+  expect_equal(log$calls[[2]]$start, as.Date("2010-01-01") + 366)
 
   vars12 <- paste0("v", 1:12)
   capture.output(msgs <- testthat::capture_messages(download_era5_data(
@@ -519,7 +515,8 @@ test_that("download_era5_data reports auto-chunking when over the field limit", 
     NULL, 0.25, "monthly", d, "bigm",
     verbose = TRUE
   )))
-  expect_true(any(grepl("The package divides it into 3 chunk\\(s\\) of a maximum of 30 year", msgs)))
+  # at most 30 years of monthly means per request
+  expect_true(any(grepl("The package downloads 3 chunk\\(s\\)", msgs)))
 })
 
 test_that("era5ify_point works for single-level data (default dataset_type)", {
@@ -545,8 +542,118 @@ test_that("era5ify_point single-level handles multi-chunk ranges", {
   out <- suppressMessages(era5ify_point(
     "pt", "2m_temperature", "2010-01-01", "2020-02-15",
     lat = 20, lon = 77.5, frequency = "daily", output_dir = d,
-    use_cache = FALSE, convert_units = FALSE
+    use_cache = FALSE, convert_units = FALSE, use_timeseries_api = FALSE
   ))
-  expect_length(log$calls, 2)
+  expect_length(log$calls, 11)
   expect_true(all(out$latitude == 20 & out$longitude == 77.5))
+})
+
+test_that("monthly max temperature is hourly beside monthly means", {
+  # max/min temperature have no monthly means; their chunks are hourly
+  hours <- seq(as.POSIXct("2020-02-01", tz = "UTC"), by = "hour", length.out = 24 * 29)
+  grid <- rbind(
+    data.frame(
+      datetime = hours[1], latitude = 10, longitude = 70,
+      variable = "total_precipitation", value = 0.003
+    ),
+    data.frame(
+      datetime = hours, latitude = 10, longitude = 70,
+      variable = "maximum_2m_temperature_since_previous_post_processing",
+      value = 300 + (as.integer(format(hours, "%H")) == 14)
+    )
+  )
+  out <- era5_grid_output(grid, "monthly")
+  expect_equal(nrow(out), 2)
+  expect_equal(out$value[out$variable == "total_precipitation"], 3 * 29)
+  expect_equal(out$value[out$variable != "total_precipitation"], 301 - 273.15)
+  per_day <- era5_grid_output(grid, "monthly", accumulation = "daily_mean")
+  expect_equal(per_day$value[per_day$variable == "total_precipitation"], 3)
+})
+
+test_that("the ERA5 point series is cached and read back without a download", {
+  withr::local_options(varunayan.cache_dir = withr::local_tempdir())
+  downloads <- 0
+  local_mocked_bindings(download_era5_timeseries = function(...) {
+    downloads <<- downloads + 1
+    data.frame(
+      datetime = as.POSIXct("2020-01-01", tz = "UTC") + 3600 * 0:1,
+      latitude = 19, longitude = 73, variable = "2m_temperature", value = c(300, 301)
+    )
+  })
+  args <- list("2m_temperature", as.Date("2020-01-01"), as.Date("2020-01-01"), 19, 73)
+  first <- suppressMessages(do.call(.era5_point_series, args))
+  second <- suppressMessages(do.call(.era5_point_series, args))
+  expect_equal(downloads, 1)
+  expect_equal(second, first, ignore_attr = TRUE)
+  expect_equal(convert_era5_units(second)$value, c(300, 301) - 273.15)
+})
+
+test_that("monthly max temperature is downloaded as hourly chunks", {
+  freqs <- character(0)
+  local_mocked_bindings(download_era5_single = function(..., frequency, output_file) {
+    freqs <<- c(freqs, frequency)
+    stop("stop after the first request")
+  })
+  try(suppressWarnings(suppressMessages(download_era5_data(
+    "single", "maximum_2m_temperature_since_previous_post_processing",
+    as.Date("2020-01-01"), as.Date("2020-12-31"), NULL, 0.25, "monthly",
+    tempdir(), "r"
+  ))), silent = TRUE)
+  expect_equal(unique(freqs), "hourly")
+})
+
+test_that("refused daily statistics fall back to hourly days of 01:00 to 00:00", {
+  d <- era5_tempdir()
+  on.exit(unlink(d, recursive = TRUE), add = TRUE)
+  calls <- list()
+  local_mocked_bindings(download_era5_single = function(variables, start_date, end_date, ...,
+                                                        statistic = NULL, output_file) {
+    calls[[length(calls) + 1L]] <<- list(statistic = statistic, end = as.Date(end_date))
+    if (!is.null(statistic)) .stop_cds_request_failed("Maximum number queued requests for this dataset has been reached")
+    hours <- seq(as.POSIXct(start_date, tz = "UTC"), by = "hour", length.out = 24 * (as.numeric(as.Date(end_date) - as.Date(start_date)) + 1))
+    era5_make_nc(output_file, vars = list(tp = function(lon, lat, tidx) tidx), times = hours)
+    output_file
+  })
+  out <- suppressMessages(era5ify_bbox(
+    "r", "total_precipitation", "2023-07-10", "2023-07-10",
+    north = 20, west = 77, south = 19.75, east = 77.5,
+    frequency = "daily", output_dir = d, use_cache = FALSE, convert_units = FALSE
+  ))
+  expect_equal(calls[[1]]$statistic, "daily_sum")
+  expect_null(calls[[2]]$statistic)
+  # the hourly request reaches 00:00 of the next day
+  expect_equal(calls[[2]]$end, as.Date("2023-07-11"))
+  expect_equal(nrow(out), 6)
+  expect_equal(unique(out$value), sum(2:25))
+})
+
+test_that("daily statistics errors other than a CDS failure are not hidden", {
+  calls <- 0
+  local_mocked_bindings(
+    download_era5_single = function(...) {
+      calls <<- calls + 1
+      .require_cds_credentials()
+    },
+    get_cds_credentials = function(...) FALSE
+  )
+  expect_error(suppressMessages(era5ify_bbox(
+    "r", "total_precipitation", "2023-07-10", "2023-07-10",
+    north = 20, west = 77, south = 19.75, east = 77.5,
+    frequency = "daily", use_cache = FALSE
+  )), "Cannot find the CDS credentials")
+  expect_equal(calls, 1)
+})
+
+test_that("a point request without credentials stops at the time-series endpoint", {
+  local_mocked_bindings(
+    get_cds_credentials = function(...) FALSE,
+    download_era5_data = function(...) stop("the gridded download started")
+  )
+  expect_error(
+    suppressMessages(era5ify_point(
+      "r", "2m_temperature", "2023-07-10", "2023-07-10",
+      lat = 20, lon = 77, use_cache = FALSE
+    )),
+    class = "cds_auth_error"
+  )
 })

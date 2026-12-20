@@ -87,8 +87,7 @@ test_that("get_time_values works correctly", {
   expect_equal(hourly_times[1], "00:00")
   expect_equal(hourly_times[24], "23:00")
 
-  daily_times <- get_time_values("daily")
-  expect_equal(daily_times, "12:00")
+  expect_equal(get_time_values("daily"), hourly_times)
 
   monthly_times <- get_time_values("monthly")
   expect_equal(monthly_times, "12:00")

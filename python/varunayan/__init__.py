@@ -1,16 +1,47 @@
-from .core import era5ify_bbox, era5ify_geojson, era5ify_point
-
-from .search_and_desc import (
-    describe_variables,
-    get_available_pressure_levels,
-    get_variable_info,
-    get_variable_long_name,
-    get_variable_units,
-    list_available_variables,
-    list_variable_categories,
-    search_variable,
+from .analysis import (
+    anomaly,
+    compare,
+    cross_correlation,
+    load_india_boundaries,
+    peak_month,
+    regrid,
+    seasonal_cycle,
+    seasonal_stat,
+    spatial_mean,
 )
-
+from .cache import (
+    cache_exists,
+    cache_stats,
+    clear_cache,
+    get_cache_dir,
+    get_cached_data,
+    invalidate_cache,
+    list_cache,
+    save_to_cache,
+    show_cache_info,
+)
+from .cmip6 import (
+    cmip6_bbox,
+    cmip6_geojson,
+    cmip6_point,
+    list_cmip6_experiments,
+    list_cmip6_models,
+    list_cmip6_variables,
+)
+from .convenience import (
+    get_era5_daily_heat_index_data,
+    get_era5_daily_heat_index_geojson,
+    get_era5_daily_heat_index_point,
+    get_era5_daily_humidity,
+    get_era5_daily_temperature,
+    get_era5_daily_wind,
+    get_era5_monthly_heat_index_data,
+)
+from .core import era5ify_bbox, era5ify_geojson, era5ify_point
+from .country import get_era5_country_temperature
+from .cru_ts import cru_ts_bbox, cru_ts_geojson, list_cru_ts_variables
+from .export import export_parquet
+from .hadex3 import hadex3_bbox, hadex3_geojson, list_hadex3_indices
 from .heat_stress import (
     calc_heat_indices,
     dewpoint_from_relative_humidity,
@@ -31,55 +62,6 @@ from .heat_stress import (
     wet_bulb_from_dewpoint,
     wet_bulb_temperature,
 )
-
-from .convenience import (
-    get_era5_daily_heat_index_data,
-    get_era5_daily_heat_index_geojson,
-    get_era5_daily_heat_index_point,
-    get_era5_daily_humidity,
-    get_era5_daily_temperature,
-    get_era5_daily_wind,
-    get_era5_monthly_heat_index_data,
-)
-
-from .cache import (
-    cache_exists,
-    cache_stats,
-    clear_cache,
-    get_cache_dir,
-    get_cached_data,
-    invalidate_cache,
-    list_cache,
-    save_to_cache,
-    show_cache_info,
-)
-
-from .spatial import (
-    aggregate_to_polygons,
-    check_grid_coverage,
-    compare_grids,
-    get_polygon_timeseries,
-    visualize_grid_overlap,
-)
-
-from .processing import (
-    categorize_variables,
-    get_aggregation_method,
-    is_max_var,
-    is_min_var,
-    is_rate_var,
-    is_sum_var,
-    max_vars,
-    min_vars,
-    rate_vars,
-    sum_vars,
-)
-
-from .imd_stations import get_imd_stations
-from .weatherunion import get_weatherunion_stations, get_weatherunion_weather
-from .live_sources import get_metar_observations, get_open_meteo_weather
-from .live_weather import get_current_weather, get_location
-
 from .imd import (
     aggregate_imd_by_frequency,
     download_imd_rainfall,
@@ -96,20 +78,10 @@ from .imd import (
     read_imd_rainfall,
     read_imd_temperature,
 )
-
-from .hadex3 import hadex3_bbox, hadex3_geojson, list_hadex3_indices
-
-from .cru_ts import cru_ts_bbox, cru_ts_geojson, list_cru_ts_variables
-
-from .cmip6 import (
-    cmip6_bbox,
-    cmip6_geojson,
-    cmip6_point,
-    list_cmip6_experiments,
-    list_cmip6_models,
-    list_cmip6_variables,
-)
-
+from .imd_stations import get_imd_stations
+from .live_sources import get_metar_observations, get_open_meteo_weather
+from .live_weather import get_current_weather, get_location
+from .modis_ndvi import modis_ndvi_bbox, modis_ndvi_geojson, modis_ndvi_point
 from .nexgddp import (
     list_nexgddp_models,
     list_nexgddp_scenarios,
@@ -119,21 +91,6 @@ from .nexgddp import (
     nexgddp_heat_stress,
     nexgddp_point,
 )
-
-from .country import get_era5_country_temperature
-
-from .analysis import (
-    anomaly,
-    compare,
-    cross_correlation,
-    load_india_boundaries,
-    peak_month,
-    regrid,
-    seasonal_cycle,
-    seasonal_stat,
-    spatial_mean,
-)
-
 from .plot import (
     plot_bars,
     plot_ccf,
@@ -145,6 +102,37 @@ from .plot import (
     plot_scatter,
     plot_series,
 )
+from .processing import (
+    categorize_variables,
+    get_aggregation_method,
+    is_max_var,
+    is_min_var,
+    is_rate_var,
+    is_sum_var,
+    max_vars,
+    min_vars,
+    rate_vars,
+    sum_vars,
+)
+from .search_and_desc import (
+    describe_variables,
+    get_available_pressure_levels,
+    get_variable_info,
+    get_variable_long_name,
+    get_variable_units,
+    list_available_variables,
+    list_variable_categories,
+    search_variable,
+)
+from .spatial import (
+    aggregate_to_polygons,
+    check_grid_coverage,
+    compare_grids,
+    get_polygon_timeseries,
+    visualize_grid_overlap,
+)
+from .spectral import evi, ndbi, ndvi
+from .weatherunion import get_weatherunion_stations, get_weatherunion_weather
 
 __all__ = [
     "era5ify_geojson",
@@ -190,6 +178,7 @@ __all__ = [
     "cache_exists",
     "get_cached_data",
     "save_to_cache",
+    "export_parquet",
     "invalidate_cache",
     "aggregate_to_polygons",
     "check_grid_coverage",
@@ -246,6 +235,12 @@ __all__ = [
     "nexgddp_geojson",
     "nexgddp_point",
     "nexgddp_heat_stress",
+    "modis_ndvi_point",
+    "modis_ndvi_bbox",
+    "modis_ndvi_geojson",
+    "ndvi",
+    "ndbi",
+    "evi",
     "get_era5_country_temperature",
     "dewpoint_from_relative_humidity",
     "load_india_boundaries",
@@ -268,4 +263,4 @@ __all__ = [
     "plot_radial_hourly",
 ]
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"

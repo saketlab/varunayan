@@ -189,9 +189,11 @@ test_that(".download_cru_ts_decade saves to (mocked) cache when enabled", {
   out_dir <- tempfile("cru")
   dir.create(out_dir)
   df <- suppressMessages(varunayan:::.download_cru_ts_decade("tmp", 1981L, 1990L, out_dir, use_cache = TRUE))
-  cached <- list.files(cache, full.names = TRUE)
-  expect_length(cached, 1L)
-  expect_equal(readRDS(cached), df)
+  # the decompressed file under the server's name, as Python stores it
+  cached <- list.files(cache, recursive = TRUE, full.names = TRUE)
+  expect_equal(cached, file.path(cache, "cru_ts", "cru_ts4.07.1981.1990.tmp.dat.nc"))
+  expect_equal(unname(tools::md5sum(cached)), unname(tools::md5sum(src)))
+  expect_length(list.files(out_dir), 0L)
 })
 
 test_that(".download_cru_ts_decade errors on HTTP failure and GET error", {

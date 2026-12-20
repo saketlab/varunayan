@@ -7,9 +7,7 @@ PIP := pip
 PYTEST := pytest
 SPHINX_BUILD := sphinx-build
 JUPYTER := jupyter
-BLACK := black
-ISORT := isort
-FLAKE8 := flake8
+RUFF := ruff
 MYPY := mypy
 
 # Directories
@@ -34,8 +32,8 @@ help:
 	@echo "  install-docs-build Install minimal documentation build dependencies"
 	@echo "  install-docs-serve Install documentation serving dependencies"
 	@echo "  install-build      Install build/distribution dependencies"
-	@echo "  format          Format code with black and isort"
-	@echo "  lint            Run linting with flake8"
+	@echo "  format          Format code and sort imports with ruff"
+	@echo "  lint            Run linting with ruff"
 	@echo "  typecheck       Run type checking with mypy"
 	@echo "  test            Run all tests with pytest"
 	@echo "  test-cov        Run tests with coverage reporting"
@@ -95,14 +93,15 @@ install-build:
 
 .PHONY: format
 format:
-	@echo "Formatting code with black and isort..."
-	$(BLACK) varunayan tests
-	$(ISORT) varunayan tests
+	@echo "Formatting code with ruff..."
+	$(RUFF) check --fix varunayan tests
+	$(RUFF) format varunayan tests
 
 .PHONY: lint
 lint:
-	@echo "Running linting with flake8..."
-	$(FLAKE8) varunayan tests
+	@echo "Running linting with ruff..."
+	$(RUFF) check varunayan tests
+	$(RUFF) format --check varunayan tests
 
 .PHONY: typecheck
 typecheck:

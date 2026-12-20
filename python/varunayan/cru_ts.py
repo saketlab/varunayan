@@ -4,16 +4,13 @@ import logging
 import os
 import tempfile
 from datetime import datetime, timedelta
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 
 import numpy as np
 import pandas as pd
 
-from ._geo_utils import (
-    download_and_decompress_gz,
-    filter_by_geojson,
-    get_or_create_cache_dir,
-)
+from ._geo_utils import download_and_decompress_gz, filter_by_bbox, filter_by_geojson
+from .cache import source_cache_dir
 
 logger = logging.getLogger(__name__)
 
@@ -51,14 +48,6 @@ _VALID_VARIABLES = [
     "cld",
     "pet",
 ]
-
-_CACHE_DIR: Optional[str] = None
-
-
-def _get_cache_dir() -> str:
-    global _CACHE_DIR
-    _CACHE_DIR = get_or_create_cache_dir("cru_ts_", _CACHE_DIR)
-    return _CACHE_DIR
 
 
 def _build_url(variable: str, decade_start: int, decade_end: int) -> str:
@@ -168,7 +157,11 @@ def _fetch_data(
 ) -> pd.DataFrame:
     """Download all needed decade files and combine into one DataFrame."""
     decades = _needed_decades(start_year, end_year)
-    cache_dir = _get_cache_dir() if use_cache else tempfile.mkdtemp(prefix="cru_ts_")
+    cache_dir = (
+        str(source_cache_dir("cru_ts"))
+        if use_cache
+        else tempfile.mkdtemp(prefix="cru_ts_")
+    )
 
     frames: List[pd.DataFrame] = []
     for ds, de in decades:
@@ -278,14 +271,9 @@ def cru_ts_bbox(
     )
 
     df = _fetch_data(variable, start_year, end_year, use_cache)
-    df = df[
-        (df["latitude"] >= south)
-        & (df["latitude"] <= north)
-        & (df["longitude"] >= west)
-        & (df["longitude"] <= east)
-    ]
+    df = filter_by_bbox(df, north, south, east, west)
     logger.info("Filtered to %d data points.", len(df))
-    return df.reset_index(drop=True)
+    return df
 
 
 def cru_ts_geojson(

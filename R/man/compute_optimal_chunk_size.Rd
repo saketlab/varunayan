@@ -19,6 +19,7 @@ Integer: maximum years (monthly) or maximum days (hourly/daily) for each chunk
 \description{
 The function uses 90\% of the CDS limit to keep a margin. For monthly
 frequency, it returns the maximum number of years. For hourly or daily
-frequency, it returns the maximum number of days.
+frequency, it returns the maximum number of days, at most a year, so that
+long requests become several jobs that CDS runs side by side.
 }
 \keyword{internal}

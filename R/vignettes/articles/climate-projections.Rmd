@@ -1,0 +1,122 @@
+---
+title: "Climate projections: NEX-GDDP-CMIP6 and CMIP6"
+output:
+  rmarkdown::html_vignette:
+    self_contained: true
+vignette: >
+  %\VignetteIndexEntry{Climate projections: NEX-GDDP-CMIP6 and CMIP6}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r, include = FALSE}
+has_suggests <- requireNamespace("ggplot2", quietly = TRUE)
+has_data <- has_suggests && nzchar(system.file("extdata", "climate_projections.rds",
+  package = "varunayan"
+))
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#",
+  eval = has_data,
+  fig.width = 10,
+  fig.height = 5,
+  fig.dpi = 150,
+  warning = FALSE,
+  message = FALSE,
+  out.width = "100%"
+)
+```
+
+This example uses one model and five years per period, too few for a climate assessment.
+
+```{r setup}
+library(varunayan)
+```
+
+## Daily projections
+
+```{r download, eval = FALSE}
+periods <- list(historical = c(2010, 2014), ssp585 = c(2046, 2050))
+projections <- function(...) {
+  do.call(rbind, lapply(names(periods), function(scenario) {
+    nexgddp_point(c("pr", "tas"), scenario, "ACCESS-CM2",
+      periods[[scenario]][1], periods[[scenario]][2],
+      latitude = 19.076, longitude = 72.878, ...
+    )
+  }))
+}
+daily <- projections()
+monthly <- projections(frequency = "monthly")
+per_day <- projections(frequency = "monthly", accumulation = "daily_mean")
+```
+
+```{r data}
+proj <- readRDS(system.file("extdata", "climate_projections.rds", package = "varunayan"))
+daily <- proj$daily
+monthly <- proj$monthly
+per_day <- proj$monthly_daily_mean
+head(daily)
+```
+
+## Monthly totals or mean daily amounts
+
+```{r accumulation}
+july <- function(d) d[d$variable == "pr" & d$month == 7 & d$year %in% c(2014, 2050), ]
+rbind(
+  transform(july(monthly), accumulation = "total"),
+  transform(july(per_day), accumulation = "daily_mean")
+)
+```
+
+```{r cycle}
+cycle <- seasonal_cycle(monthly, "value", by = c("variable", "scenario"))
+plot_series(cycle[cycle$variable == "pr", ], "month", "value",
+  by = "scenario",
+  title = "Mumbai rainfall, ACCESS-CM2", ylabel = "mm per month"
+)
+plot_series(cycle[cycle$variable == "tas", ], "month", "value",
+  by = "scenario",
+  title = "Mumbai temperature, ACCESS-CM2", ylabel = "°C"
+)
+round(xtabs(value ~ month + interaction(variable, scenario), cycle), 1)
+```
+
+## The model's own grid: CMIP6 from the CDS
+
+```{r cmip6-download, eval = FALSE}
+cmip6 <- cmip6_point(
+  c("precipitation", "near_surface_air_temperature"), "ssp5_8_5", "access_cm2",
+  2046, 2050,
+  latitude = 19.076, longitude = 72.878
+)
+```
+
+```{r cmip6}
+cmip6 <- proj$cmip6
+head(cmip6)
+cmip6$variable <- c(precipitation = "pr", near_surface_air_temperature = "tas")[cmip6$variable]
+both <- rbind(
+  transform(seasonal_cycle(cmip6, "value", by = "variable"), source = "CMIP6"),
+  transform(cycle[cycle$scenario == "ssp585", c("variable", "month", "value")],
+    source = "NEX-GDDP-CMIP6"
+  )
+)
+plot_series(both[both$variable == "pr", ], "month", "value",
+  by = "source",
+  title = "Mumbai rainfall 2046-2050, SSP5-8.5", ylabel = "mm per month"
+)
+plot_series(both[both$variable == "tas", ], "month", "value",
+  by = "source",
+  title = "Mumbai temperature 2046-2050, SSP5-8.5", ylabel = "°C"
+)
+```
+
+## Cache and export
+
+```{r export, eval = has_data && requireNamespace("arrow", quietly = TRUE) && requireNamespace("sf", quietly = TRUE)}
+path <- export_parquet(daily, tempfile(fileext = ".parquet"), geometry = TRUE)
+pr_2050 <- arrow::open_dataset(path) |>
+  dplyr::filter(variable == "pr", year == 2050) |>
+  dplyr::collect()
+dim(pr_2050)
+```

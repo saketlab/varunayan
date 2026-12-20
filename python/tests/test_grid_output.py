@@ -329,7 +329,10 @@ def test_yearly_totals_and_means(year: int):
             total += 0.001 * (c + 1) * calendar.monthrange(year, m)[1]
         assert total == pytest.approx(0.001 * (c + 1) * ndays)
         assert _value(out, latitude=lat, variable="tp") == pytest.approx(total)
-        assert _value(out, latitude=lat, variable="t2m") == pytest.approx(275.5)
+        # months weigh by their days
+        days = [calendar.monthrange(year, m)[1] for m in range(1, 13)]
+        t2m = sum((270.0 + t) * d for t, d in enumerate(days)) / ndays
+        assert _value(out, latitude=lat, variable="t2m") == pytest.approx(t2m)
         assert _value(out, latitude=lat, variable="mx2t") == pytest.approx(291.0)
         assert _value(out, latitude=lat, variable="mn2t") == pytest.approx(249.0)
 
@@ -567,3 +570,63 @@ def test_aggregate_to_features_keeps_year_month_and_level():
     for col in ("pressure_level", "year", "month", "datetime", "variable"):
         assert col in out.columns
     assert len(out) == 8
+
+
+def test_accumulation_daily_mean_from_hourly():
+    # Mon 6 and Tue 7 Jan 2020, 24 hourly steps of 1 mm: one week, 48 mm.
+    times = [str(t) for t in pd.date_range("2020-01-06", periods=48, freq="h")]
+    df = _grid(times, [(1.0, 2.0)], {"tp": lambda t, c: 0.001})
+    total = to_long_grid(df, "weekly")
+    daily = to_long_grid(df, "weekly", accumulation="daily_mean")
+    assert _value(total, variable="tp") == pytest.approx(48.0)
+    assert _value(daily, variable="tp") == pytest.approx(24.0)
+
+
+def test_accumulation_daily_mean_from_monthly_means():
+    # Monthly-means product: 1 mm/day in Jan and Feb 2020 (31 + 29 days).
+    df = _grid(
+        ["2020-01-01", "2020-02-01"],
+        [(1.0, 2.0)],
+        {"tp": lambda t, c: 0.001, "t2m": lambda t, c: 300.0},
+    )
+    total = to_long_grid(df, "yearly")
+    daily = to_long_grid(df, "yearly", accumulation="daily_mean")
+    assert _value(total, variable="tp") == pytest.approx(60.0)
+    assert _value(daily, variable="tp") == pytest.approx(1.0)
+    assert _value(daily, variable="t2m") == pytest.approx(300.0 - K)
+
+
+def test_unknown_accumulation_raises():
+    df = _grid(["2020-01-01"], [(1.0, 2.0)], {"tp": lambda t, c: 0.001})
+    with pytest.raises(ValueError, match="accumulation"):
+        to_long_grid(df, "monthly", accumulation="mean")
+
+
+def test_monthly_max_temperature_is_hourly_beside_monthly_means():
+    # max/min temperature have no monthly means; their chunks are hourly
+    hours = pd.date_range("2020-02-01", "2020-02-29 23:00", freq="h")
+    hourly = pd.DataFrame(
+        {
+            "valid_time": hours,
+            "latitude": 10.0,
+            "longitude": 70.0,
+            "mx2t": 300.0 + (hours.hour == 14),
+        }
+    )
+    monthly = pd.DataFrame(
+        {
+            "valid_time": [pd.Timestamp("2020-02-01")],
+            "latitude": 10.0,
+            "longitude": 70.0,
+            "tp": 0.003,
+        }
+    )
+    df = pd.concat([monthly, hourly], ignore_index=True)
+    total = to_long_grid(df, frequency="monthly", dropna=True)
+    per_day = to_long_grid(df, "monthly", accumulation="daily_mean", dropna=True)
+    assert len(total) == 2
+    total = total.set_index("variable")["value"]
+    assert total["tp"] == pytest.approx(3.0 * 29)
+    assert total["mx2t"] == pytest.approx(301.0 - 273.15)
+    assert per_day.set_index("variable")["value"]["tp"] == pytest.approx(3.0)
+    assert to_long_grid(df.iloc[:0], frequency="monthly").empty

@@ -1,17 +1,13 @@
 #' NASA NEX-GDDP-CMIP6 Downscaled Daily Climate Projections
 #'
 #' Downloads and processes NASA Earth Exchange Global Daily Downscaled
-#' Projections for CMIP6 (NEX-GDDP-CMIP6) at 0.25-degree (~25 km) spatial
-#' resolution across 35 climate models, 5 scenarios (`historical`, `ssp126`,
-#' `ssp245`, `ssp370`, `ssp585`), and 9 daily surface variables.
+#' Projections for CMIP6 (NEX-GDDP-CMIP6), daily on a 0.25-degree grid.
 #'
 #' Data are read anonymously (no API key required) from the AWS Open Data
 #' Registry (`s3://nex-gddp-cmip6`), defaulting to the latest available file
 #' version (`v2.0` where available, which fixes v1.x humidity, precipitation,
-#' and temperature artifacts). Spatial and temporal subsets are read directly
-#' via GDAL `/vsicurl/` HTTP byte-range requests in `terra` without downloading
-#' the full ~250 MB global annual NetCDF files, with automatic fallback to
-#' streaming download and local `ncdf4` slicing.
+#' and temperature artifacts). Subsets are read with GDAL `/vsicurl/` byte-range
+#' requests in `terra`, falling back to a full download sliced with `ncdf4`.
 #'
 #' @references
 #' Thrasher, B., Wang, W., Michaelis, A., Melton, F., Lee, T., & Nemani, R.
@@ -26,9 +22,6 @@
 .NEXGDDP_FREQUENCIES <- c("daily", "monthly", "yearly")
 .NEXGDDP_VERSIONS <- c("latest", "v2.0", "v1.2", "v1.1", "v1.0")
 .NEXGDDP_VERSION_RANK <- c("v2.0" = 4L, "v1.2" = 3L, "v1.1" = 2L, "v1.0" = 1L)
-
-.NEXGDDP_TEMP_VARS <- c("tas", "tasmax", "tasmin")
-.NEXGDDP_FLUX_VARS <- c("pr")
 
 .NEXGDDP_SCENARIO_ALIASES <- c(
   "historical" = "historical",
@@ -46,12 +39,12 @@
   "ssp5-8.5" = "ssp585"
 )
 
-# Session-level in-memory cache of S3 directory listings
+# S3 listings, per session
 .nexgddp_s3_env <- new.env(parent = emptyenv())
 
 #' Variable catalog for NASA NEX-GDDP-CMIP6 projections
 #'
-#' Returns all 9 daily surface climate variables available in the NASA
+#' Returns the daily surface climate variables in the NASA
 #' NEX-GDDP-CMIP6 archive together with native units, converted units, and
 #' ERA5 equivalents.
 #'
@@ -98,9 +91,12 @@ list_nexgddp_variables <- function(...) {
   )
 }
 
+.NEXGDDP_TEMP_VARS <- with(list_nexgddp_variables(), variable[raw_unit == "K" & unit != "K"])
+.NEXGDDP_FLUX_VARS <- with(list_nexgddp_variables(), variable[raw_unit == "kg m-2 s-1" & unit == "mm/day"])
+
 #' Scenario catalog for NASA NEX-GDDP-CMIP6 projections
 #'
-#' Returns the 5 scenarios (historical plus four Shared Socioeconomic Pathways)
+#' Returns the scenarios (historical and Shared Socioeconomic Pathways)
 #' hosted in the AWS Open Data NASA NEX-GDDP-CMIP6 archive along with valid
 #' year bounds.
 #'
@@ -129,7 +125,7 @@ list_nexgddp_scenarios <- function(...) {
 
 #' Model catalog for NASA NEX-GDDP-CMIP6 projections
 #'
-#' Returns all 35 global climate models in the AWS Open Data NASA
+#' Returns the global climate models in the AWS Open Data NASA
 #' NEX-GDDP-CMIP6 archive with ensemble member, grid label, available
 #' scenarios, and any missing variables.
 #'
@@ -210,27 +206,7 @@ list_nexgddp_models <- function(...) {
   )
 }
 
-# ---- Internal helpers ----
-
-.nexgddp_empty_df <- function(frequency = "daily") {
-  if (frequency == "monthly") {
-    return(data.frame(
-      year = integer(0), month = integer(0),
-      latitude = numeric(0), longitude = numeric(0),
-      model = character(0), scenario = character(0),
-      variable = character(0), value = numeric(0),
-      stringsAsFactors = FALSE
-    ))
-  }
-  if (frequency == "yearly") {
-    return(data.frame(
-      year = integer(0),
-      latitude = numeric(0), longitude = numeric(0),
-      model = character(0), scenario = character(0),
-      variable = character(0), value = numeric(0),
-      stringsAsFactors = FALSE
-    ))
-  }
+.nexgddp_empty_df <- function() {
   data.frame(
     date = character(0), year = integer(0), month = integer(0), day = integer(0),
     latitude = numeric(0), longitude = numeric(0),
@@ -304,7 +280,9 @@ list_nexgddp_models <- function(...) {
                                      start_year, end_year,
                                      months = 1:12,
                                      frequency = "daily",
-                                     version = "latest") {
+                                     version = "latest",
+                                     accumulation = "total") {
+  .check_accumulation(accumulation)
   vars <- .nexgddp_normalize_variables(variables)
   scens <- .nexgddp_normalize_scenarios(scenario)
   mdls <- .nexgddp_normalize_models(model)
@@ -333,14 +311,7 @@ list_nexgddp_models <- function(...) {
     )
   }
 
-  if (is.null(months)) {
-    months_clean <- 1:12
-  } else {
-    months_clean <- sort(unique(as.integer(months)))
-    if (length(months_clean) == 0L || anyNA(months_clean) || any(months_clean < 1L | months_clean > 12L)) {
-      stop("months must contain integers in 1..12.", call. = FALSE)
-    }
-  }
+  months_clean <- .clean_months(months)
 
   scen_tbl <- list_nexgddp_scenarios()
   for (s in scens) {
@@ -396,25 +367,38 @@ list_nexgddp_models <- function(...) {
     years = seq.int(sy, ey),
     months = months_clean,
     frequency = frequency,
-    version = version
+    version = version,
+    accumulation = accumulation
   )
 }
 
+# dates of a full year, for a file without a readable time axis
 .nexgddp_calendar_dates <- function(year, n_days) {
-  if (n_days == 360L) {
-    idx <- 0:359
-    mo <- (idx %/% 30L) + 1L
-    dy <- (idx %% 30L) + 1L
-    yr <- rep(as.integer(year), 360L)
-  } else {
-    is_leap <- (n_days == 366L)
-    mlens <- c(31L, if (is_leap) 29L else 28L, 31L, 30L, 31L, 30L, 31L, 31L, 30L, 31L, 30L, 31L)
-    mo <- rep(seq_len(12L), times = mlens)[seq_len(n_days)]
-    dy <- unlist(lapply(mlens, seq_len), use.names = FALSE)[seq_len(n_days)]
-    yr <- rep(as.integer(year), n_days)
+  cal <- switch(as.character(n_days),
+    "360" = "360_day",
+    "365" = "noleap",
+    "366" = "all_leap",
+    stop(sprintf("Cannot date the %d days of %d without a time axis.", n_days, year), call. = FALSE)
+  )
+  .parse_cf_time(seq_len(n_days) - 1, sprintf("days since %04d-01-01", as.integer(year)), cal)
+}
+
+.nexgddp_terra_dates <- function(times, year) {
+  d <- as.Date(times)
+  # terra garbles 360-day calendars: their dates repeat or go backwards
+  if (anyNA(d) || any(diff(d) <= 0)) {
+    return(.nexgddp_calendar_dates(year, length(d)))
   }
-  iso <- sprintf("%04d-%02d-%02d", yr, mo, dy)
-  list(date = iso, year = yr, month = mo, day = dy)
+  .parse_cf_time(as.numeric(d), "days since 1970-01-01", "proleptic_gregorian")
+}
+
+.nexgddp_nc_dates <- function(nc, year) {
+  time <- nc$dim$time
+  cal <- ncdf4::ncatt_get(nc, "time", "calendar")
+  tryCatch(
+    .parse_cf_time(time$vals, time$units, if (cal$hasatt) cal$value else "standard"),
+    error = function(e) .nexgddp_calendar_dates(year, time$len)
+  )
 }
 
 .nexgddp_convert_values <- function(vals, variable, convert_units = TRUE) {
@@ -472,7 +456,6 @@ list_nexgddp_models <- function(...) {
     }
   }
 
-  # Parse year and version from each .nc key
   nc_keys <- keys[grepl("\\.nc$", keys)]
   year_map <- list()
   for (k in nc_keys) {
@@ -538,17 +521,45 @@ list_nexgddp_models <- function(...) {
   }
 }
 
+# lat, lon and t give the cell of each value in flat
+.nexgddp_tidy <- function(flat, lat, lon, t, cal, model, scenario, variable, convert_units) {
+  flat[abs(flat) > 1e15] <- NA_real_
+  flat <- .nexgddp_convert_values(flat, variable, convert_units)
+  ok <- !is.na(flat)
+  if (!any(ok)) {
+    return(NULL)
+  }
+  t <- t[ok]
+  data.frame(
+    date = cal$date[t],
+    year = cal$year[t],
+    month = cal$month[t],
+    day = cal$day[t],
+    latitude = round(lat[ok], 4),
+    longitude = round(lon[ok], 4),
+    model = model,
+    scenario = scenario,
+    variable = variable,
+    value = flat[ok],
+    stringsAsFactors = FALSE
+  )
+}
+
+.nexgddp_bind <- function(frames) {
+  frames <- Filter(function(f) !is.null(f) && nrow(f) > 0L, frames)
+  if (length(frames)) as.data.frame(data.table::rbindlist(frames)) else .nexgddp_empty_df()
+}
+
 .nexgddp_read_terra_vsicurl <- function(s3_url, variable, model, scenario,
                                         year, months,
                                         north, south, east, west,
                                         convert_units = TRUE) {
   dsn <- sprintf('NETCDF:"/vsicurl/%s":%s', s3_url, variable)
   r <- terra::rast(dsn)
-  n_days <- terra::nlyr(r)
-  cal <- .nexgddp_calendar_dates(year, n_days)
+  cal <- .nexgddp_terra_dates(terra::time(r), year)
   t_idx <- which(cal$month %in% months)
   if (length(t_idx) == 0L) {
-    return(.nexgddp_empty_df("daily"))
+    return(.nexgddp_empty_df())
   }
 
   r_sub <- r[[t_idx]]
@@ -556,7 +567,7 @@ list_nexgddp_models <- function(...) {
   frames <- list()
 
   for (iv in intervals) {
-    # Pad extent slightly so boundary cell centers at .125/.375/.625/.875 are included
+    # keeps boundary centres at .125/.375/.625/.875
     ex <- terra::ext(
       max(0, iv[1] - 0.13),
       min(360, iv[2] + 0.13),
@@ -577,41 +588,18 @@ list_nexgddp_models <- function(...) {
 
     vals_mat <- terra::values(cropped, mat = TRUE)
     vals_mat <- vals_mat[in_box, , drop = FALSE]
-    lats_in <- round(lats[in_box], 4)
-    lons_in <- round(lons[in_box], 4)
-
     n_cells <- nrow(vals_mat)
     n_t <- ncol(vals_mat)
-    flat <- as.numeric(vals_mat)
-    flat[abs(flat) > 1e15] <- NA_real_
-    flat <- .nexgddp_convert_values(flat, variable, convert_units)
-    ok <- !is.na(flat)
-    if (!any(ok)) next
-
-    t_rep <- rep(seq_len(n_t), each = n_cells)[ok]
-    c_rep <- rep(seq_len(n_cells), times = n_t)[ok]
-
-    frames[[length(frames) + 1L]] <- data.frame(
-      date = cal$date[t_idx][t_rep],
-      year = cal$year[t_idx][t_rep],
-      month = cal$month[t_idx][t_rep],
-      day = cal$day[t_idx][t_rep],
-      latitude = lats_in[c_rep],
-      longitude = lons_in[c_rep],
-      model = rep(model, sum(ok)),
-      scenario = rep(scenario, sum(ok)),
-      variable = rep(variable, sum(ok)),
-      value = flat[ok],
-      stringsAsFactors = FALSE
+    frames[[length(frames) + 1L]] <- .nexgddp_tidy(
+      as.numeric(vals_mat),
+      lat = rep(lats[in_box], times = n_t),
+      lon = rep(lons[in_box], times = n_t),
+      t = rep(t_idx, each = n_cells),
+      cal, model, scenario, variable, convert_units
     )
   }
 
-  if (length(frames) == 0L) {
-    return(.nexgddp_empty_df("daily"))
-  }
-  out <- do.call(rbind, frames)
-  rownames(out) <- NULL
-  out
+  .nexgddp_bind(frames)
 }
 
 .nexgddp_read_local_nc <- function(nc_file, variable, model, scenario,
@@ -628,17 +616,16 @@ list_nexgddp_models <- function(...) {
   lat_idx <- which(lats >= south & lats <= north)
   lon_idx <- which(lons_norm >= west & lons_norm <= east)
   if (length(lat_idx) == 0L || length(lon_idx) == 0L) {
-    return(.nexgddp_empty_df("daily"))
+    return(.nexgddp_empty_df())
   }
 
-  t_len <- nc$dim$time$len
-  cal <- .nexgddp_calendar_dates(year, t_len)
+  cal <- .nexgddp_nc_dates(nc, year)
   t_idx <- which(cal$month %in% months)
   if (length(t_idx) == 0L) {
-    return(.nexgddp_empty_df("daily"))
+    return(.nexgddp_empty_df())
   }
 
-  # Split lon_idx into contiguous runs for prime-meridian crossing
+  # contiguous lon runs; splits at the prime meridian
   gaps <- which(diff(lon_idx) > 1L)
   starts <- c(1L, gaps + 1L)
   ends <- c(gaps, length(lon_idx))
@@ -657,41 +644,19 @@ list_nexgddp_models <- function(...) {
       collapse_degen = FALSE
     )
     raw <- raw[, , t_rel, drop = FALSE]
-    flat <- as.numeric(raw)
-    flat[abs(flat) > 1e15] <- NA_real_
-    flat <- .nexgddp_convert_values(flat, variable, convert_units)
-    ok <- !is.na(flat)
-    if (!any(ok)) next
-
     n_lo <- length(sub_lon_idx)
     n_la <- length(lat_idx)
     n_t <- length(t_idx)
-
-    lon_vec <- rep(round(lons_norm[sub_lon_idx], 4), times = n_la * n_t)[ok]
-    lat_vec <- rep(rep(round(lats[lat_idx], 4), each = n_lo), times = n_t)[ok]
-    t_vec <- rep(seq_len(n_t), each = n_lo * n_la)[ok]
-
-    frames[[length(frames) + 1L]] <- data.frame(
-      date = cal$date[t_idx][t_vec],
-      year = cal$year[t_idx][t_vec],
-      month = cal$month[t_idx][t_vec],
-      day = cal$day[t_idx][t_vec],
-      latitude = lat_vec,
-      longitude = lon_vec,
-      model = rep(model, sum(ok)),
-      scenario = rep(scenario, sum(ok)),
-      variable = rep(variable, sum(ok)),
-      value = flat[ok],
-      stringsAsFactors = FALSE
+    frames[[length(frames) + 1L]] <- .nexgddp_tidy(
+      as.numeric(raw),
+      lat = rep(rep(lats[lat_idx], each = n_lo), times = n_t),
+      lon = rep(lons_norm[sub_lon_idx], times = n_la * n_t),
+      t = rep(t_idx, each = n_lo * n_la),
+      cal, model, scenario, variable, convert_units
     )
   }
 
-  if (length(frames) == 0L) {
-    return(.nexgddp_empty_df("daily"))
-  }
-  out <- do.call(rbind, frames)
-  rownames(out) <- NULL
-  out
+  .nexgddp_bind(frames)
 }
 
 .nexgddp_fetch_single_year <- function(model, scenario, variable, year, months,
@@ -713,12 +678,10 @@ list_nexgddp_models <- function(...) {
     convert_units = isTRUE(convert_units)
   ))
 
-  if (isTRUE(use_cache)) {
-    cached <- check_cache(cache_key)
-    if (!is.null(cached) && file.exists(cached)) {
-      message(sprintf("Loading NEX-GDDP-CMIP6 %s (%s/%s/%d) from cache", variable, model, scenario, year))
-      return(readRDS(cached))
-    }
+  cached <- if (isTRUE(use_cache)) .load_cached_frame(cache_key)
+  if (!is.null(cached)) {
+    message(sprintf("Loading NEX-GDDP-CMIP6 %s (%s/%s/%d) from cache", variable, model, scenario, year))
+    return(cached)
   }
 
   resolved <- .nexgddp_resolve_s3_key(
@@ -731,7 +694,6 @@ list_nexgddp_models <- function(...) {
     variable, model, scenario, year, resolved$version
   ))
 
-  # 1. Primary path: GDAL /vsicurl/ byte-range partial read directly on AWS S3
   df <- NULL
   for (attempt in seq_len(retry_attempts)) {
     df <- tryCatch(
@@ -744,29 +706,31 @@ list_nexgddp_models <- function(...) {
         NULL
       }
     )
-    if (!is.null(df)) break
+    if (!.nexgddp_incomplete(df, months)) break
   }
 
-  # 2. Fallback: download annual NetCDF from S3 and slice locally with ncdf4
-  if (is.null(df)) {
+  if (.nexgddp_incomplete(df, months)) {
     tmp_nc <- tempfile(pattern = "nexgddp_", fileext = ".nc")
     on.exit(unlink(tmp_nc), add = TRUE)
     last_err <- NULL
     for (attempt in seq_len(retry_attempts)) {
-      ok <- tryCatch({
-        resp <- httr::GET(
-          s3_url,
-          httr::user_agent(.NEXGDDP_UA),
-          httr::write_disk(tmp_nc, overwrite = TRUE),
-          httr::timeout(timeout)
-        )
-        httr::stop_for_status(resp)
-        TRUE
-      }, error = function(e) {
-        last_err <<- e
-        if (attempt < retry_attempts) Sys.sleep(2 * attempt)
-        FALSE
-      })
+      ok <- tryCatch(
+        {
+          resp <- httr::GET(
+            s3_url,
+            httr::user_agent(.NEXGDDP_UA),
+            httr::write_disk(tmp_nc, overwrite = TRUE),
+            httr::timeout(timeout)
+          )
+          httr::stop_for_status(resp)
+          TRUE
+        },
+        error = function(e) {
+          last_err <<- e
+          if (attempt < retry_attempts) Sys.sleep(2 * attempt)
+          FALSE
+        }
+      )
       if (isTRUE(ok)) break
     }
     if (!file.exists(tmp_nc) || file.info(tmp_nc)$size == 0) {
@@ -785,40 +749,44 @@ list_nexgddp_models <- function(...) {
     )
   }
 
-  if (isTRUE(use_cache)) {
-    rds_tmp <- tempfile(fileext = ".rds")
-    on.exit(unlink(rds_tmp), add = TRUE)
-    saveRDS(df, rds_tmp)
-    tryCatch(
-      save_to_cache(rds_tmp, cache_key),
-      error = function(e) warning("Cannot save NEX-GDDP data to cache: ", conditionMessage(e), call. = FALSE)
-    )
+  if (.nexgddp_incomplete(df, months)) {
+    warning(sprintf(
+      "NEX-GDDP-CMIP6 %s (%s/%s/%d) has %d days; it is not cached.",
+      variable, model, scenario, year, length(unique(df$date))
+    ), call. = FALSE)
+  } else if (isTRUE(use_cache)) {
+    .save_cached_frame(cache_key, df)
   }
 
   df
 }
 
-.nexgddp_aggregate_frequency <- function(df, frequency) {
+# NULL, or fewer than 28 dates a month: a failed or truncated read
+.nexgddp_incomplete <- function(df, months) {
+  is.null(df) || length(unique(df$date)) < 28L * length(unique(months))
+}
+
+.nexgddp_group_cols <- function(frequency) {
+  c("year", if (frequency == "monthly") "month", "latitude", "longitude", "model", "scenario", "variable")
+}
+
+# raw pr is a rate, so never summed; sorted as in Python
+.nexgddp_aggregate_frequency <- function(df, frequency, accumulation = "total",
+                                         convert_units = TRUE) {
   if (nrow(df) == 0L || frequency == "daily") {
     return(df)
   }
-  if (frequency == "monthly") {
-    agg <- stats::aggregate(
-      value ~ year + month + latitude + longitude + model + scenario + variable,
-      data = df,
-      FUN = function(x) mean(x, na.rm = TRUE)
-    )
-    return(agg)
-  }
-  if (frequency == "yearly") {
-    agg <- stats::aggregate(
-      value ~ year + latitude + longitude + model + scenario + variable,
-      data = df,
-      FUN = function(x) mean(x, na.rm = TRUE)
-    )
-    return(agg)
-  }
-  stop("Unsupported frequency: ", frequency, call. = FALSE)
+  by <- .nexgddp_group_cols(frequency)
+  sum_vars <- if (accumulation == "total" && isTRUE(convert_units)) .NEXGDDP_FLUX_VARS else character()
+  dt <- data.table::as.data.table(df)
+  agg <- dt[, list(value = if (all(is.na(value))) {
+    NA_real_
+  } else if (.BY$variable %in% sum_vars) {
+    sum(value, na.rm = TRUE)
+  } else {
+    mean(value, na.rm = TRUE)
+  }), keyby = by]
+  as.data.frame(agg)
 }
 
 .fetch_nexgddp <- function(parsed, north, south, east, west,
@@ -832,7 +800,7 @@ list_nexgddp_models <- function(...) {
     stringsAsFactors = FALSE
   )
   frames <- lapply(seq_len(nrow(combos)), function(i) {
-    .nexgddp_fetch_single_year(
+    df <- .nexgddp_fetch_single_year(
       model = combos$model[i],
       scenario = combos$scenario[i],
       variable = combos$variable[i],
@@ -848,13 +816,13 @@ list_nexgddp_models <- function(...) {
       timeout = timeout,
       retry_attempts = retry_attempts
     )
+    # a file holds one year, so no period spans two files
+    .nexgddp_aggregate_frequency(df, parsed$frequency, parsed$accumulation, convert_units)
   })
-  out <- do.call(rbind, frames)
-  rownames(out) <- NULL
-  .nexgddp_aggregate_frequency(out, parsed$frequency)
+  out <- .nexgddp_bind(frames)
+  if (parsed$frequency != "daily") data.table::setorderv(out, intersect(.nexgddp_group_cols(parsed$frequency), names(out)))
+  out
 }
-
-# ---- Exported user functions ----
 
 #' Download NASA NEX-GDDP-CMIP6 projections for a bounding box
 #'
@@ -862,10 +830,10 @@ list_nexgddp_models <- function(...) {
 #' projections from the AWS Open Data NASA NEX-GDDP-CMIP6 archive (no API key
 #' required) and filters them to a geographic bounding box.
 #'
-#' Note that NEX-GDDP-CMIP6 grid centers sit at half-step offsets
+#' NEX-GDDP-CMIP6 grid centers sit at half-step offsets
 #' (`0.125, 0.375, 0.625, 0.875` degrees), shifted by 0.125 degrees relative
 #' to ERA5 and IMD 0.25-degree rainfall (`0.00, 0.25, 0.50, 0.75`), and are
-#' bias-corrected against GMFD (Sheffield et al. 2006) rather than ERA5 or IMD.
+#' bias-corrected against GMFD (Sheffield et al. 2006).
 #'
 #' @param variables Character vector of variable names (e.g. `"tas"`,
 #'   `"tasmax"`, `"hurs"`, `"pr"`). See [list_nexgddp_variables()].
@@ -885,6 +853,8 @@ list_nexgddp_models <- function(...) {
 #'   (default: `1:12`).
 #' @param frequency Temporal aggregation: `"daily"` (default), `"monthly"`, or
 #'   `"yearly"`.
+#' @param accumulation For monthly or yearly `pr`: `"total"` (default, mm per
+#'   period) or `"daily_mean"` (mm/day). Other variables are averaged.
 #' @param version Dataset version to resolve: `"latest"` (default, selects
 #'   `v2.0` where available), `"v2.0"`, `"v1.2"`, `"v1.1"`, or `"v1.0"`.
 #' @param convert_units If `TRUE` (default), converts `tas`/`tasmax`/`tasmin`
@@ -912,6 +882,7 @@ nexgddp_bbox <- function(variables, scenario, model,
                          north, south, east, west,
                          months = 1:12,
                          frequency = "daily",
+                         accumulation = "total",
                          version = "latest",
                          convert_units = TRUE,
                          use_cache = TRUE,
@@ -920,7 +891,8 @@ nexgddp_bbox <- function(variables, scenario, model,
                          ...) {
   parsed <- .validate_nexgddp_inputs(
     variables, scenario, model, start_year, end_year,
-    months = months, frequency = frequency, version = version
+    months = months, frequency = frequency, version = version,
+    accumulation = accumulation
   )
   if (!validate_bbox(north, south, east, west)) {
     stop("Invalid bounding box coordinates.", call. = FALSE)
@@ -935,11 +907,7 @@ nexgddp_bbox <- function(variables, scenario, model,
   if (nrow(data) == 0L) {
     return(data)
   }
-  data <- data[
-    data$latitude >= south & data$latitude <= north &
-      data$longitude >= west & data$longitude <= east, ,
-    drop = FALSE
-  ]
+  data <- .filter_bbox(data, north, south, east, west)
   rownames(data) <- NULL
   data
 }
@@ -968,6 +936,7 @@ nexgddp_geojson <- function(variables, scenario, model,
                             geojson_file,
                             months = 1:12,
                             frequency = "daily",
+                            accumulation = "total",
                             version = "latest",
                             convert_units = TRUE,
                             use_cache = TRUE,
@@ -976,16 +945,10 @@ nexgddp_geojson <- function(variables, scenario, model,
                             ...) {
   parsed <- .validate_nexgddp_inputs(
     variables, scenario, model, start_year, end_year,
-    months = months, frequency = frequency, version = version
+    months = months, frequency = frequency, version = version,
+    accumulation = accumulation
   )
-  if (!is.character(geojson_file) || length(geojson_file) != 1L || !file.exists(geojson_file)) {
-    stop("GeoJSON file not found: ", geojson_file, call. = FALSE)
-  }
-
-  region_sf <- sf::st_read(geojson_file, quiet = TRUE)
-  if (!is.na(sf::st_crs(region_sf))) {
-    region_sf <- sf::st_transform(region_sf, 4326)
-  }
+  region_sf <- .read_region(geojson_file)
   bb <- sf::st_bbox(region_sf)
   north <- min(90, as.numeric(bb[["ymax"]]) + 0.3)
   south <- max(-90, as.numeric(bb[["ymin"]]) - 0.3)
@@ -999,7 +962,7 @@ nexgddp_geojson <- function(variables, scenario, model,
     timeout = timeout, retry_attempts = retry_attempts
   )
   if (nrow(data) > 0L) {
-    data <- filter_dataframe_by_geojson(data, geojson_file)
+    data <- filter_dataframe_by_geojson(data, region_sf)
   }
   rownames(data) <- NULL
   data
@@ -1030,6 +993,7 @@ nexgddp_point <- function(variables, scenario, model,
                           latitude, longitude,
                           months = 1:12,
                           frequency = "daily",
+                          accumulation = "total",
                           version = "latest",
                           convert_units = TRUE,
                           use_cache = TRUE,
@@ -1038,7 +1002,8 @@ nexgddp_point <- function(variables, scenario, model,
                           ...) {
   parsed <- .validate_nexgddp_inputs(
     variables, scenario, model, start_year, end_year,
-    months = months, frequency = frequency, version = version
+    months = months, frequency = frequency, version = version,
+    accumulation = accumulation
   )
   if (!validate_coordinates(latitude, longitude)) {
     stop("Invalid coordinates: latitude must be in [-90, 90] and longitude in [-180, 180].", call. = FALSE)
@@ -1059,10 +1024,7 @@ nexgddp_point <- function(variables, scenario, model,
     return(data)
   }
 
-  pts <- unique(data[, c("latitude", "longitude"), drop = FALSE])
-  dists <- .cmip6_haversine_km(latitude, longitude, pts$latitude, pts$longitude)
-  best <- pts[which.min(dists), , drop = FALSE]
-  out <- data[data$latitude == best$latitude & data$longitude == best$longitude, , drop = FALSE]
+  out <- .nearest_by_km(data, latitude, longitude)
   rownames(out) <- NULL
   out
 }
@@ -1074,14 +1036,13 @@ nexgddp_point <- function(variables, scenario, model,
 #' near-surface air temperature (`tas`) and relative humidity (`hurs`), with
 #' optional shortwave solar load (`rsds`) for mean radiant temperature.
 #'
-#' Pass either a tidy data.frame previously returned by [nexgddp_bbox()],
+#' Pass either a tidy data.frame returned by [nexgddp_bbox()],
 #' [nexgddp_geojson()], or [nexgddp_point()] via `data`, or provide
 #' `scenario`, `model`, `start_year`, `end_year`, and a region to fetch the
 #' required variables automatically.
 #'
-#' Note that daily-mean `tas` is paired with daily-mean `hurs` (pairing
-#' `tasmax` with 24-hour mean `hurs` would overstate afternoon peak wet-bulb
-#' temperature). Defaults to `version = "latest"` (`v2.0`) to avoid v1.0
+#' Pairs daily-mean `tas` with daily-mean `hurs`; `tasmax` with daily-mean
+#' `hurs` overstates the afternoon wet-bulb temperature. The v1.0 files have
 #' humidity artifacts.
 #'
 #' @param data Optional tidy data.frame from `nexgddp_*` containing at least
@@ -1198,7 +1159,9 @@ nexgddp_heat_stress <- function(data = NULL,
 
   extract_var <- function(vname) {
     sub <- data[data$variable == vname, , drop = FALSE]
-    if (nrow(sub) == 0L) return(NULL)
+    if (nrow(sub) == 0L) {
+      return(NULL)
+    }
     sub_keys <- do.call(paste, c(sub[id_cols], sep = "\r"))
     m <- match(out_keys, sub_keys)
     as.numeric(sub$value[m])

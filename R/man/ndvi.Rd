@@ -12,7 +12,8 @@ ndvi(nir, red)
 \item{red}{Red reflectance.}
 }
 \value{
-NDVI in the range -1 to 1, the same shape as the inputs.
+NDVI in the range -1 to 1, the same shape as the inputs. Zero
+denominators return \code{NaN} (\code{NA} for \code{SpatRaster}).
 }
 \description{
 \code{NDVI = (NIR - Red) / (NIR + Red)} from surface reflectance, e.g. Landsat 8-9
@@ -28,5 +29,5 @@ combinations for monitoring vegetation. Remote Sensing of Environment,
 8(2), 127-150. \doi{10.1016/0034-4257(79)90013-0}
 }
 \seealso{
-\code{\link[=ndbi]{ndbi()}}
+\code{\link[=ndbi]{ndbi()}}, \code{\link[=evi]{evi()}}
 }

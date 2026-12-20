@@ -1,7 +1,6 @@
 from .geojson_utils import (
     convert_to_geojson,
     create_geojson_from_bbox,
-    create_temp_geojson,
     extract_coords_from_geometry,
     get_bounding_box,
     is_valid_geojson,
@@ -17,7 +16,6 @@ __all__ = [
     "is_valid_geojson",
     "convert_to_geojson",
     "create_geojson_from_bbox",
-    "create_temp_geojson",
     "Colors",
     "get_logger",
     "set_v_geoj_utl",

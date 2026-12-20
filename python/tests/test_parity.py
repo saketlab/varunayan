@@ -1,11 +1,12 @@
 """Run parity/cases.json; R's test-parity.R runs the same cases."""
 
+import datetime as dt
 import hashlib
 import json
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from unittest.mock import patch
 
 import numpy as np
@@ -14,7 +15,10 @@ import pytest
 
 import varunayan
 from varunayan import live_sources, live_weather
+from varunayan.core import _to_period_start
+from varunayan.processing import variable_lists
 from varunayan.processing.grid_output import to_long_grid
+from varunayan.search_and_desc import single_levels_variables
 
 CASES = Path(__file__).resolve().parents[2] / "parity" / "cases.json"
 
@@ -28,19 +32,37 @@ def _nan(values: List[Any]) -> List[Any]:
     return [np.nan if v is None else v for v in values]
 
 
-def _era5_grid_output(data: pd.DataFrame, frequency: str, convert_units: bool) -> Any:
+def _era5_grid_output(
+    data: pd.DataFrame,
+    frequency: str,
+    convert_units: bool,
+    accumulation: str = "total",
+    period: Optional[List[str]] = None,
+) -> Any:
     # R era5_grid_output() takes the long grid; Python to_long_grid() takes the
     # wide grid from the NetCDF file.
+    # a joint pivot would pad variables with missing values
     keys = [
         c for c in ("datetime", "latitude", "longitude", "pressure_level") if c in data
     ]
-    wide = data.pivot_table(
-        index=keys, columns="variable", values="value", aggfunc="first", dropna=False
-    ).reset_index()
-    wide.columns.name = None
-    wide = wide.rename(columns={"datetime": "valid_time"})
-    wide["valid_time"] = pd.to_datetime(wide["valid_time"])
-    return to_long_grid(wide, frequency, convert_units)
+    parts = []
+    for _, part in data.groupby("variable", sort=False):
+        wide = part.pivot_table(
+            index=keys,
+            columns="variable",
+            values="value",
+            aggfunc="first",
+            dropna=False,
+        ).reset_index()
+        wide.columns.name = None
+        wide = wide.rename(columns={"datetime": "valid_time"})
+        wide["valid_time"] = pd.to_datetime(wide["valid_time"])
+        if period:
+            first, last = (dt.datetime.fromisoformat(d) for d in period)
+            wide = _to_period_start(wide, first, last)
+        parts.append(to_long_grid(wide, frequency, convert_units, accumulation))
+    order = ["datetime"] + keys[1:] + ["variable"]
+    return pd.concat(parts).sort_values(order, ignore_index=True)
 
 
 def _run(case: Dict[str, Any]) -> Any:
@@ -124,6 +146,9 @@ def test_cases_cover_every_function() -> None:
         "mean_radiant_temperature",
         "calc_heat_indices",
         "utci_sparse",
+        "ndvi",
+        "ndbi",
+        "evi",
     }
 
 
@@ -155,6 +180,26 @@ def test_version_matches_r() -> None:
     description = Path(__file__).resolve().parents[2] / "R" / "DESCRIPTION"
     match = re.search(r"^Version:\s*(\S+)", description.read_text(), re.M)
     assert match and varunayan.__version__ == match.group(1)
+
+
+def test_variable_lists_match_r_and_cover_the_catalog() -> None:
+    source = Path(__file__).resolve().parents[2] / "R" / "R" / "variable_lists.R"
+    for name in ("sum_vars", "max_vars", "min_vars", "rate_vars"):
+        block = re.search(rf"^{name} <- c\((.*?)^\)", source.read_text(), re.M | re.S)
+        assert block
+        in_r = re.findall(r'"([^"]+)"', block.group(1))
+        assert sorted(in_r) == sorted(getattr(variable_lists, name)), name
+
+    for var in single_levels_variables.mean_rates_variables:
+        assert variable_lists.is_rate_var(var["name"]), var["name"]
+        assert variable_lists.is_period_var(var["name"]), var["name"]
+    for name in (
+        "total_sky_direct_solar_radiation_at_surface",
+        "clear_sky_direct_solar_radiation_at_surface",
+        "downward_uv_radiation_at_the_surface",
+        "northward_gravity_wave_surface_stress",
+    ):
+        assert variable_lists.is_sum_var(name), name
 
 
 LIVE: Dict[str, Any] = json.loads((CASES.parent / "live_cases.json").read_text())

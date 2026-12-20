@@ -9,7 +9,8 @@ filter_dataframe_by_geojson(df, geojson_file)
 \arguments{
 \item{df}{data.frame with latitude and longitude columns}
 
-\item{geojson_file}{Character string path to GeoJSON file}
+\item{geojson_file}{Character string path to GeoJSON file, or an sf object
+already read from it}
 }
 \value{
 data.frame with spatially filtered data

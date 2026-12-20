@@ -22,6 +22,7 @@ era5ify_geojson(
   output_dir = tempdir(),
   use_cache = TRUE,
   convert_units = TRUE,
+  accumulation = "total",
   verbose = FALSE,
   level = c("union", "feature")
 )
@@ -57,6 +58,10 @@ era5ify_geojson(
 When TRUE, the function returns temperature variables in Celsius (converted from Kelvin).
 It returns precipitation variables in mm (converted from meters).}
 
+\item{accumulation}{For accumulated variables (precipitation, evaporation,
+radiation) at daily or coarser frequency: \code{"total"} (default, the sum over
+each period) or \code{"daily_mean"} (the mean daily amount, for example mm/day).}
+
 \item{verbose}{If TRUE, print detailed progress messages}
 
 \item{level}{\code{"union"} (default) returns one row for each grid cell inside
@@ -73,6 +78,9 @@ data.frame with processed climate data. When \code{convert_units = TRUE}:
 \item Precipitation variables (e.g., total_precipitation): mm
 \item Other variables: original ERA5 units
 }
+A day runs from 01:00 to 00:00 UTC of the next day for totals, maxima and
+minima, and from 00:00 to 23:00 for other variables, as in ECMWF's daily
+statistics.
 }
 \description{
 PascalCase aliases for all exported functions. The aliases keep backward

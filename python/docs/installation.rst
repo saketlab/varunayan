@@ -54,7 +54,7 @@ To contribute to varunayan:
    cd varunayan/python
    pip install -e ".[dev]"
 
-The ``dev`` extra installs pytest, black, isort, flake8 and mypy.
+The ``dev`` extra installs pytest, ruff and mypy.
 
 Verification
 ------------

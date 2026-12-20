@@ -5,7 +5,6 @@ from __future__ import annotations
 import calendar
 import logging
 import os
-import tempfile
 import time
 from typing import Callable, Dict, List, Optional
 
@@ -13,7 +12,9 @@ import numpy as np
 import pandas as pd
 import requests
 
-from ._geo_utils import atomic_open
+from ._geo_utils import atomic_open, filter_by_bbox
+from .cache import source_cache_dir
+from .processing.grid_output import check_accumulation
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +159,7 @@ def download_imd_rainfall(
     ds = f"rainfall_{resolution}"
     if ds not in IMD_GRID_SPECS:
         raise ValueError(f"Invalid resolution {resolution}. Use 0.25 or 1.0.")
-    out = output_dir or os.path.join(tempfile.gettempdir(), "imd_data")
+    out = output_dir or str(source_cache_dir("imd"))
     return [
         _download_imd_year(ds, y, out, use_cache)
         for y in range(start_year, end_year + 1)
@@ -176,7 +177,7 @@ def download_imd_temperature(
     if var_type not in ("tmax", "tmin"):
         raise ValueError(f"var_type must be 'tmax' or 'tmin', got '{var_type}'")
     ds = f"{var_type}_1.0"
-    out = output_dir or os.path.join(tempfile.gettempdir(), "imd_data")
+    out = output_dir or str(source_cache_dir("imd"))
     return [
         _download_imd_year(ds, y, out, use_cache)
         for y in range(start_year, end_year + 1)
@@ -291,12 +292,7 @@ def filter_imd_by_bbox(
     west: float,
 ) -> pd.DataFrame:
     """Filter IMD data to a lat/lon bounding box."""
-    return data[
-        (data["latitude"] >= south)
-        & (data["latitude"] <= north)
-        & (data["longitude"] >= west)
-        & (data["longitude"] <= east)
-    ].reset_index(drop=True)
+    return filter_by_bbox(data, north, south, east, west)
 
 
 def filter_imd_by_geojson(data: pd.DataFrame, geojson_file: str) -> pd.DataFrame:
@@ -307,20 +303,25 @@ def filter_imd_by_geojson(data: pd.DataFrame, geojson_file: str) -> pd.DataFrame
 
 
 def aggregate_imd_by_frequency(
-    data: pd.DataFrame, frequency: str = "daily"
+    data: pd.DataFrame, frequency: str = "daily", accumulation: str = "total"
 ) -> pd.DataFrame:
-    """Aggregate IMD data: SUM for rainfall, MEAN for temperature."""
+    """Aggregate IMD data: mean for temperature; for rainfall the total over
+    each period (``accumulation='total'``) or the mean daily rainfall
+    (``accumulation='daily_mean'``, mm/day)."""
+    check_accumulation(accumulation)
     if frequency == "daily":
         return data
 
     value_col = "rainfall" if "rainfall" in data.columns else "temperature"
-    agg_func = "sum" if value_col == "rainfall" else "mean"
+    total = value_col == "rainfall" and accumulation == "total"
+    agg_func = "sum" if total else "mean"
     df = data.copy()
     df["date"] = pd.to_datetime(df["date"])
 
     if frequency == "weekly":
-        df["period"] = df["date"].dt.isocalendar().week.astype(int)
-        df["year"] = df["date"].dt.year
+        iso = df["date"].dt.isocalendar()
+        df["period"] = iso.week.astype(int)
+        df["year"] = iso.year.astype(int)
         group_cols = ["year", "period", "latitude", "longitude"]
     elif frequency == "monthly":
         df["period"] = df["date"].dt.month
@@ -344,8 +345,10 @@ def _pipeline(
     use_cache: bool,
     resolution: Optional[float],
     filter_fn: Callable[[pd.DataFrame], pd.DataFrame],
+    accumulation: str = "total",
 ) -> pd.DataFrame:
     """Download, read, filter, aggregate."""
+    check_accumulation(accumulation)
     years = list(range(start_year, end_year + 1))
     if var_type == "rainfall":
         res = resolution if resolution is not None else 0.25
@@ -366,7 +369,7 @@ def _pipeline(
             start_year, end_year, var_type, use_cache=use_cache
         )
         data = process_imd_files(files, var_type, years=years)
-    return aggregate_imd_by_frequency(filter_fn(data), frequency)
+    return aggregate_imd_by_frequency(filter_fn(data), frequency, accumulation)
 
 
 def imd_rainfall_bbox(
@@ -380,8 +383,13 @@ def imd_rainfall_bbox(
     resolution: float = 0.25,
     frequency: str = "daily",
     use_cache: bool = True,
+    accumulation: str = "total",
 ) -> pd.DataFrame:
-    """Download, bbox-filter, aggregate IMD rainfall."""
+    """Download, bbox-filter, aggregate IMD rainfall.
+
+    ``accumulation`` sets what weekly, monthly or yearly rainfall means: the
+    total over the period ('total') or the mean daily rainfall ('daily_mean').
+    """
     return _pipeline(
         request_id,
         start_year,
@@ -391,6 +399,7 @@ def imd_rainfall_bbox(
         use_cache,
         resolution,
         lambda d: filter_imd_by_bbox(d, north, south, east, west),
+        accumulation,
     )
 
 
@@ -402,8 +411,12 @@ def imd_rainfall_geojson(
     resolution: float = 0.25,
     frequency: str = "daily",
     use_cache: bool = True,
+    accumulation: str = "total",
 ) -> pd.DataFrame:
-    """Download, geojson-filter, aggregate IMD rainfall."""
+    """Download, geojson-filter, aggregate IMD rainfall.
+
+    ``accumulation`` is as in :func:`imd_rainfall_bbox`.
+    """
     return _pipeline(
         request_id,
         start_year,
@@ -413,6 +426,7 @@ def imd_rainfall_geojson(
         use_cache,
         resolution,
         lambda d: filter_imd_by_geojson(d, geojson_file),
+        accumulation,
     )
 
 

@@ -24,9 +24,33 @@ Requires Python 3.10+. ERA5 downloads need a CDS API key. Set CDS_API_KEY (or CD
 ```python
 from varunayan import era5ify_bbox, era5ify_point, era5ify_geojson, spatial_mean
 
-df = era5ify_bbox(request_id="demo", variables=["2m_temperature"], start_date="2023-06-01", end_date="2023-06-30", north=28.7, south=28.5, east=77.3, west=77.0, frequency="daily")
-df = era5ify_point(request_id="point", variables=["2m_temperature"], start_date="2023-06-01", end_date="2023-06-30", lat=28.6, lon=77.2)
-df = era5ify_geojson(request_id="geo", variables=["2m_temperature"], start_date="2023-06-01", end_date="2023-06-30", json_file="region.geojson", level="feature")
+df = era5ify_bbox(
+    request_id="demo",
+    variables=["2m_temperature"],
+    start_date="2023-06-01",
+    end_date="2023-06-30",
+    north=28.7,
+    south=28.5,
+    east=77.3,
+    west=77.0,
+    frequency="daily",
+)
+df = era5ify_point(
+    request_id="point",
+    variables=["2m_temperature"],
+    start_date="2023-06-01",
+    end_date="2023-06-30",
+    lat=28.6,
+    lon=77.2,
+)
+df = era5ify_geojson(
+    request_id="geo",
+    variables=["2m_temperature"],
+    start_date="2023-06-01",
+    end_date="2023-06-30",
+    json_file="region.geojson",
+    level="feature",
+)
 
 # Regional mean, weighted by cos(latitude)
 daily = spatial_mean(df, "value", by=["variable", "datetime"])

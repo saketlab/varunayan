@@ -1,9 +1,9 @@
 # Tests for ERA5 aggregation rules (R/variable_lists.R).
 
-test_that("variable lists are character vectors of short/long name pairs", {
+test_that("variable lists are character vectors of distinct names", {
   for (v in list(sum_vars, max_vars, min_vars, rate_vars)) {
     expect_type(v, "character")
-    expect_true(length(v) %% 2 == 0)
+    expect_false(anyDuplicated(tolower(v)) > 0)
     expect_false(anyNA(v))
   }
   expect_true(all(c("tp", "total_precipitation", "ssrd") %in% sum_vars))
@@ -32,8 +32,10 @@ test_that("is_sum_var identifies accumulated variables", {
   expect_true(is_sum_var("TOTAL_PRECIPITATION"))
   expect_true(is_sum_var("ssrd"))
   expect_true(is_sum_var("evaporation"))
-  # token match within an underscore-separated name
-  expect_true(is_sum_var("tp_daily"))
+  # whole names only, as in Python: a snowfall rate is averaged
+  expect_false(is_sum_var("tp_daily"))
+  expect_false(is_sum_var("mean_snowfall_rate"))
+  expect_equal(.aggregation_method("maximum_2m_temperature_since_previous_post_processing"), "max")
   expect_false(is_sum_var("2m_temperature"))
   expect_false(is_sum_var("t2m"))
   expect_false(is_sum_var("maximum_2m_temperature"))

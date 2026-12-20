@@ -18,6 +18,12 @@ run_case <- function(case) {
   args <- lapply(args, function(a) if (is.list(a) && length(a) == 0) character(0) else a)
   if (!is.null(case$data)) {
     data <- as.data.frame(lapply(case$data, na_from_null), stringsAsFactors = FALSE)
+    # hourly data aggregated to days: the package's shift comes first
+    if (!is.null(args$period)) {
+      data$datetime <- as.POSIXct(data$datetime, tz = "UTC")
+      data <- .to_period_start(data, args$period[1], args$period[2])
+      args$period <- NULL
+    }
     do.call(fn, c(list(data), args))
   } else {
     do.call(fn, args)
@@ -59,7 +65,8 @@ test_that("parity cases cover every analysis function", {
     "era5_grid_output", "relative_humidity_from_dewpoint", "vapor_pressure_from_dewpoint",
     "wet_bulb_temperature", "wet_bulb_from_dewpoint", "heat_index", "heat_index_from_dewpoint",
     "humidex", "wbgt_simple", "wbgt_shade", "heat_index_risk_category", "wbgt_risk_category",
-    "utci_category", "utci", "mean_radiant_temperature", "calc_heat_indices", "utci_sparse"
+    "utci_category", "utci", "mean_radiant_temperature", "calc_heat_indices", "utci_sparse",
+    "ndvi", "ndbi", "evi"
   )))
 })
 

@@ -384,7 +384,7 @@ def _process_pressure_levels_single_feature(
         return pd.DataFrame(agg_df)
 
     spatial_agg = df.groupby(group_cols, as_index=False)[var_cols].mean()
-    freq_map = {"daily": "D", "weekly": "W", "monthly": "MS", "yearly": "AS"}
+    freq_map = {"daily": "D", "weekly": "W", "monthly": "MS", "yearly": "YS"}
 
     if frequency not in freq_map:
         raise ValueError(f"Invalid frequency: {frequency}")

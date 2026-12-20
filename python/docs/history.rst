@@ -1,9 +1,76 @@
 Release History
 ===============
 
-Unreleased
-----------
+v0.5.0 (2026-12-05)
+-------------------
 
+* The cache is shared with the R package. The default directory is the one R's
+  ``tools::R_user_dir("varunayan", "cache")`` gives (``VARUNAYAN_CACHE_DIR``
+  overrides it), with one directory per source and the same file names and
+  formats, so IMD, CRU TS, HadEX3, CMIP6, NEX-GDDP, MODIS and ERA5 data
+  downloaded in one language is reused by the other. IMD, CRU TS and HadEX3 files are
+  now kept between sessions.
+* Daily and weekly ERA5 totals, maxima and minima take each day from 01:00 to
+  00:00 of the next day, as ECMWF's daily statistics do: an hourly
+  accumulation, mean rate or maximum since the previous post-processing
+  covers the hour before its time step. Earlier versions gave each day 00:00
+  to 23:00, one hour early. R does the same.
+* Daily and weekly ERA5 data on the 0.25 degree grid come from ECMWF's daily
+  statistics (``derived-era5-*-daily-statistics``), a 24th of the hourly data.
+  CDS runs these one request at a time; a request it refuses or fails is
+  downloaded as hourly data.
+* Daily and weekly ``total_sky_direct_solar_radiation_at_surface``,
+  ``clear_sky_direct_solar_radiation_at_surface``,
+  ``downward_uv_radiation_at_the_surface`` and
+  ``northward_gravity_wave_surface_stress`` are sums, as for the other
+  accumulated variables. Each day of a ``mean_*`` rate or flux is 01:00 to
+  00:00.
+* Missing CDS credentials stop a run at once, without retries.
+  ``~/.cdsapirc`` is written only when the credentials change.
+* Monthly and yearly requests download every maximum and minimum "since
+  previous post-processing" variable as hourly data, as in R, and no longer
+  fail: the monthly-means product does not have them.
+* GeoJSON bounds come from the coordinates, as in R; a stored ``bbox`` can be
+  3-D or stale. Polygon filtering reads only the grid rows and columns it
+  needs, and ``era5ify_bbox`` no longer writes a temporary GeoJSON file.
+* ERA5 chunks are chosen as in R: hourly chunks are at most a year, and
+  monthly chunks are whole years or the months of one year. Chunks are
+  downloaded three at a time. A request that the CDS rejects as too large is
+  split without retries.
+* ERA5 downloads are cached by the exact CDS request, which R sends in the
+  same form, so a repeated request is not sent to the CDS again
+  (``use_cache=False`` turns this off).
+* Monthly ERA5 requests ask for the months requested and no longer whole
+  years. Pressure-level requests use the same format as single levels.
+* ``era5ify_point`` downloads the 2 x 2 grid cells around the point and
+  returns the one nearest cell. Daily and weekly single-level data come from
+  the CDS time-series endpoint, as in R.
+* Yearly means weigh each month by its days. Yearly frequency no longer uses
+  the deprecated pandas ``"AS"`` alias.
+* ``surface_solar_radiation_downwards`` and
+  ``surface_thermal_radiation_downwards`` are summed as accumulated variables.
+* A downloaded file is read as ZIP or NetCDF by its content, not its name.
+* ``list_cache``, ``cache_stats``, ``show_cache_info`` and ``clear_cache``
+  cover every source.
+* Hourly ``era5ify_point`` data from the CDS time-series endpoint is cached,
+  and shared with R. So is ``get_open_meteo_weather`` history once its last
+  day is a week old.
+* The ``*_since_previous_post_processing`` maximum and minimum variables take
+  the maximum and minimum when aggregated, as in R.
+* Weekly IMD data groups ISO weeks by ISO year: 1 January no longer joins the
+  last week of the same year.
+* NEX-GDDP downloads fetch four files at a time, and stop trying the NASA NCCS
+  server after it fails to connect.
+* New ``export_parquet``: writes a table to Parquet, or GeoParquet with
+  ``geometry=True`` or a GeoDataFrame, with rows sorted by variable, time and
+  place so that filtered reads skip most of the file. Install with
+  ``pip install "varunayan[parquet]"``.
+* New ``accumulation`` argument (``"total"`` or ``"daily_mean"``) in
+  ``era5ify_*``, ``imd_rainfall_*``, ``aggregate_imd_by_frequency``,
+  ``nexgddp_*`` and ``cmip6_*``. Weekly, monthly and yearly precipitation (and
+  other accumulated variables) is the total over each period by default in all
+  of them; ``"daily_mean"`` gives the mean daily amount (mm/day). NEX-GDDP and
+  monthly CMIP6 precipitation are no longer mean daily rates.
 * New ``get_weatherunion_stations`` and ``get_weatherunion_weather`` for Zomato
   Weather Union observations.
 * New ``get_metar_observations`` (airport observations worldwide) and
@@ -25,6 +92,17 @@ Unreleased
   endpoint, as in R.
 * Plots use an installed font with a bold face (Arial on macOS).
 * New notebook ``07_diurnal_cycle``.
+* New ``modis_ndvi_point``, ``modis_ndvi_bbox`` and ``modis_ndvi_geojson``:
+  MODIS Terra and Aqua 250 m 16-day NDVI, EVI and NDBI from the Microsoft
+  Planetary Computer, with no API key.
+* CMIP6 requests go to the CDS three at a time, and MODIS requests four at a
+  time.
+* New ``ndvi``, ``ndbi`` and ``evi`` for surface reflectance, as in R.
+* New notebook ``08_vegetation``.
+* New notebook ``09_climate_projections``.
+* Higher minimum versions: pandas 2.0, geopandas 1.0, numpy 1.23, shapely 2.0,
+  xarray 2023.1, matplotlib 3.7, netCDF4 1.6.5, cdsapi 0.7.5, and pyarrow 14
+  for the ``parquet`` extra. The package did not import with the old ones.
 
 v0.4.0 (2026-10-20)
 -------------------

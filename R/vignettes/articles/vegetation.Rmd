@@ -1,0 +1,78 @@
+---
+title: "Vegetation from MODIS: NDVI, EVI and NDBI"
+output:
+  rmarkdown::html_vignette:
+    self_contained: true
+vignette: >
+  %\VignetteIndexEntry{Vegetation from MODIS: NDVI, EVI and NDBI}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r, include = FALSE}
+has_suggests <- requireNamespace("ggplot2", quietly = TRUE)
+has_data <- has_suggests && nzchar(system.file("extdata", "vegetation.rds",
+  package = "varunayan"
+))
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#",
+  eval = has_data,
+  fig.width = 10,
+  fig.height = 5,
+  fig.dpi = 150,
+  warning = FALSE,
+  message = FALSE,
+  out.width = "100%"
+)
+```
+
+```{r setup}
+library(varunayan)
+```
+
+## Two points
+
+```{r download, eval = FALSE}
+bengaluru <- modis_ndvi_point(12.9757, 77.6050, "2023-01-01", "2023-12-31",
+  satellite = "both"
+)
+```
+
+```{r data}
+veg <- readRDS(system.file("extdata", "vegetation.rds", package = "varunayan"))
+points <- veg$points
+head(points)
+```
+
+`pixel_reliability`: 0 good, 1 marginal, 2 snow or ice, 3 cloud.
+
+```{r ndvi}
+clear <- points[points$pixel_reliability <= 1, ]
+plot_series(clear, "date", "ndvi", by = "site", title = "NDVI, 2023", ylabel = "NDVI")
+```
+
+```{r ndbi}
+plot_series(clear, "date", "ndbi", by = "site", title = "NDBI, 2023", ylabel = "NDBI")
+```
+
+## A region
+
+```{r city-download, eval = FALSE}
+city <- modis_ndvi_bbox(13.10, 12.85, 77.75, 77.45, "2023-01-01", "2023-12-31")
+```
+
+```{r city}
+city <- veg$city
+head(city)
+plot_series(city, "date", "ndvi_mean",
+  ribbon = c("ndvi_min", "ndvi_max"),
+  title = "NDVI over Bengaluru, 2023", ylabel = "NDVI"
+)
+```
+
+## Your own reflectance
+
+```{r spectral}
+c(ndvi(nir = 0.45, red = 0.08), ndbi(swir = 0.30, nir = 0.22), evi(nir = 0.45, red = 0.08, blue = 0.04))
+```

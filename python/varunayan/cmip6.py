@@ -1,35 +1,38 @@
-"""CMIP6 climate projections from the Copernicus Climate Data Store.
-
-Downloads and processes Coupled Model Intercomparison Project Phase 6 (CMIP6)
-climate projections from Copernicus CDS (``projections-cmip6``) across 58
-models, 51 variables, 9 experiments (historical and SSPs), and monthly, daily,
-or fixed temporal resolutions (Eyring et al. 2016).
-"""
+"""CMIP6 climate projections from the Copernicus Climate Data Store (``projections-cmip6``)."""
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import os
 import re
-import shutil
 import tempfile
 import time
 import zipfile
-from datetime import date, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import cdsapi
-import geopandas as gpd
 import netCDF4
 import numpy as np
 import pandas as pd
 
-from ._geo_utils import filter_by_geojson, haversine_km
-from .cache import get_cache_dir
-from .config import ensure_cdsapi_config
+from ._geo_utils import (
+    NETCDF_LOCK,
+    clean_months,
+    filter_by_bbox,
+    filter_by_geojson,
+    nearest_cell,
+    read_region,
+    split_dates,
+    validate_bbox,
+    validate_point,
+)
+from .cache import source_cache_dir, source_cache_key
+from .config import CDSAuthError, ensure_cdsapi_config
+from .core import CDS_WORKERS, CDSRequestFailed, _is_auth_error
+from .processing.grid_output import check_accumulation
 
 logger = logging.getLogger(__name__)
 
@@ -59,27 +62,6 @@ _PRESSURE_LEVELS: Tuple[str, ...] = (
     "850",
     "925",
     "1000",
-)
-
-_TEMP_VARS = frozenset(
-    {
-        "air_temperature",
-        "daily_maximum_near_surface_air_temperature",
-        "daily_minimum_near_surface_air_temperature",
-        "near_surface_air_temperature",
-        "sea_surface_temperature",
-        "surface_temperature",
-        "surface_temperature_of_sea_ice",
-    }
-)
-
-_FLUX_VARS = frozenset(
-    {
-        "evaporation_including_sublimation_and_transpiration",
-        "precipitation",
-        "snowfall_flux",
-        "total_runoff",
-    }
 )
 
 _VARIABLE_RECORDS: List[Tuple[str, str, str, str, str, bool, str, Optional[str]]] = [
@@ -725,12 +707,16 @@ _EXPERIMENT_RECORDS: List[Tuple[str, str, int, int, str]] = [
 _VAR_META: Dict[str, Tuple[str, str, str, str, bool, str, Optional[str]]] = {
     rec[0]: rec[1:] for rec in _VARIABLE_RECORDS
 }
+_TEMP_VARS = frozenset(r[0] for r in _VARIABLE_RECORDS if r[3:5] == ("K", "°C"))
+_FLUX_VARS = frozenset(
+    r[0] for r in _VARIABLE_RECORDS if r[3:5] == ("kg m-2 s-1", "mm/day")
+)
 _VALID_MODELS = frozenset(rec[0] for rec in _MODEL_RECORDS)
 _VALID_EXPERIMENTS = frozenset(rec[0] for rec in _EXPERIMENT_RECORDS)
 
 
 def list_cmip6_variables() -> pd.DataFrame:
-    """Return a DataFrame of all 51 Copernicus CDS CMIP6 variables."""
+    """Return the Copernicus CDS CMIP6 variable catalog."""
     return pd.DataFrame(
         _VARIABLE_RECORDS,
         columns=[
@@ -747,12 +733,12 @@ def list_cmip6_variables() -> pd.DataFrame:
 
 
 def list_cmip6_models() -> pd.DataFrame:
-    """Return a DataFrame of all 58 Copernicus CDS CMIP6 models."""
+    """Return the Copernicus CDS CMIP6 model catalog."""
     return pd.DataFrame(_MODEL_RECORDS, columns=["model", "label", "country"])
 
 
 def list_cmip6_experiments() -> pd.DataFrame:
-    """Return a DataFrame of all 9 Copernicus CDS CMIP6 experiments."""
+    """Return the Copernicus CDS CMIP6 experiment catalog."""
     return pd.DataFrame(
         _EXPERIMENT_RECORDS,
         columns=["experiment", "label", "start_year", "end_year", "description"],
@@ -764,10 +750,7 @@ def _as_unique_str_list(value: Union[str, Sequence[str]], name: str) -> List[str
         items = [value]
     else:
         items = [str(v) for v in value]
-    seen: Dict[str, None] = {}
-    for item in items:
-        seen[item] = None
-    out = list(seen.keys())
+    out = list(dict.fromkeys(items))
     if not out:
         raise ValueError(f"{name} must be a non-empty string or sequence of strings.")
     return out
@@ -782,7 +765,9 @@ def _validate_inputs(
     temporal_resolution: str,
     months: Optional[Sequence[int]],
     levels: Optional[Union[str, int, Sequence[Union[str, int]]]],
+    accumulation: str = "total",
 ) -> Dict[str, Any]:
+    check_accumulation(accumulation)
     if temporal_resolution not in _TEMPORAL_RESOLUTIONS:
         raise ValueError(
             f"Invalid temporal_resolution '{temporal_resolution}'. "
@@ -809,8 +794,7 @@ def _validate_inputs(
     bad_models = [m for m in model_list if m not in _VALID_MODELS]
     if bad_models:
         raise ValueError(
-            f"Invalid CMIP6 model(s): {', '.join(bad_models)}. "
-            "See list_cmip6_models()."
+            f"Invalid CMIP6 model(s): {', '.join(bad_models)}. See list_cmip6_models()."
         )
 
     for v in var_list:
@@ -840,10 +824,7 @@ def _validate_inputs(
                 f"Years must lie within {_YEAR_MIN}-{_YEAR_MAX}; requested {sy}-{ey}."
             )
         years = list(range(sy, ey + 1))
-        raw_months = list(range(1, 13)) if months is None else [int(m) for m in months]
-        months_norm = sorted(set(raw_months))
-        if not months_norm or any(m < 1 or m > 12 for m in months_norm):
-            raise ValueError("months must contain integers between 1 and 12.")
+        months_norm = clean_months(months)
 
     levels_norm: Optional[List[str]] = None
     if levels is not None:
@@ -887,7 +868,7 @@ def _build_cmip6_request(
     levels: Optional[Sequence[str]] = None,
     area: Optional[Sequence[float]] = None,
 ) -> Dict[str, Any]:
-    """Build a single Copernicus CDS ``projections-cmip6`` request payload."""
+    """Build a single Copernicus CDS projections-cmip6 request payload."""
     req: Dict[str, Any] = {
         "temporal_resolution": temporal_resolution,
         "experiment": experiment,
@@ -909,81 +890,24 @@ def _build_cmip6_request(
 def _parse_cf_time(
     time_vals: np.ndarray, time_units: str, calendar: str = "standard"
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[str]]:
-    """Decode CF time coordinates across standard, 365_day/noleap, 366_day, and 360_day calendars."""
-    cal = (calendar or "standard").strip().lower()
-    m = re.match(
-        r"^\s*(seconds?|minutes?|hours?|days?|months?)\s+since\s+"
-        r"(\d{4})-(\d{1,2})-(\d{1,2})"
-        r"(?:[T\s]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}(?:\.\d+)?))?)?",
-        time_units.strip(),
-        flags=re.IGNORECASE,
-    )
-    if m is None:
-        raise ValueError(
-            f"Unsupported CF time units in CMIP6 NetCDF file: {time_units}"
-        )
-
-    unit_kind = m.group(1).lower().rstrip("s")
-    y0, m0, d0 = int(m.group(2)), int(m.group(3)), int(m.group(4))
-    h0 = float(m.group(5)) if m.group(5) is not None else 0.0
-    min0 = float(m.group(6)) if m.group(6) is not None else 0.0
-    s0 = float(m.group(7)) if m.group(7) is not None else 0.0
-
+    """Decode CF time coordinates in any CF calendar."""
     tv = np.asarray(time_vals, dtype=float)
-    yr: np.ndarray
-    mo: np.ndarray
-    dy: np.ndarray
-
-    if unit_kind == "month":
+    # cftime takes months only in the 360_day calendar
+    m = re.match(r"\s*months?\s+since\s+(\d{4})-(\d{1,2})-(\d{1,2})", time_units, re.I)
+    if m is not None:
+        y0, m0, d0 = map(int, m.groups())
         total_m = y0 * 12 + (m0 - 1) + np.round(tv).astype(int)
-        yr = (total_m // 12).astype(int)
-        mo = (total_m % 12 + 1).astype(int)
-        dy = np.full(len(yr), d0, dtype=int)
-        dates = [
-            f"{int(y):04d}-{int(mm):02d}-{int(dd):02d}" for y, mm, dd in zip(yr, mo, dy)
-        ]
-        return yr, mo, dy, dates
-
-    scale = {
-        "day": 1.0,
-        "hour": 1.0 / 24.0,
-        "minute": 1.0 / 1440.0,
-        "second": 1.0 / 86400.0,
-    }[unit_kind]
-    base_frac = (h0 * 3600.0 + min0 * 60.0 + s0) / 86400.0
-    day_offsets = np.floor(tv * scale + base_frac + 1e-9).astype(int)
-
-    if cal == "360_day":
-        base_ord = y0 * 360 + (m0 - 1) * 30 + (d0 - 1)
-        ord_vals = base_ord + day_offsets
-        yr = (ord_vals // 360).astype(int)
-        rem = ord_vals - yr * 360
-        mo = (rem // 30 + 1).astype(int)
-        dy = (rem - (mo - 1) * 30 + 1).astype(int)
-    elif cal in ("365_day", "noleap", "366_day", "all_leap"):
-        dpm = (
-            [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-            if cal in ("365_day", "noleap")
-            else [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-        )
-        yr_len = sum(dpm)
-        cum = np.array([0] + list(np.cumsum(dpm)), dtype=int)
-        base_ord = y0 * yr_len + int(cum[m0 - 1]) + (d0 - 1)
-        ord_vals = base_ord + day_offsets
-        yr = (ord_vals // yr_len).astype(int)
-        doy = ord_vals - yr * yr_len
-        mo = np.asarray(np.searchsorted(cum[1:], doy, side="right"), dtype=int) + 1
-        dy = (doy - cum[mo - 1] + 1).astype(int)
+        yr, mo = total_m // 12, total_m % 12 + 1
+        dy: np.ndarray = np.full(len(yr), d0, dtype=int)
     else:
-        base_dt = date(y0, m0, d0)
-        py_dates = [base_dt + timedelta(days=int(off)) for off in day_offsets]
-        yr = np.array([d.year for d in py_dates], dtype=int)
-        mo = np.array([d.month for d in py_dates], dtype=int)
-        dy = np.array([d.day for d in py_dates], dtype=int)
-
-    dates = [
-        f"{int(y):04d}-{int(mm):02d}-{int(dd):02d}" for y, mm, dd in zip(yr, mo, dy)
-    ]
+        cal = (calendar or "standard").strip().lower()
+        try:
+            return split_dates(tv, time_units.strip(), cal)
+        except ValueError as e:
+            raise ValueError(
+                f"Unsupported CF time units in CMIP6 NetCDF file: {time_units} ({cal})"
+            ) from e
+    dates = [f"{y:04d}-{mm:02d}-{dd:02d}" for y, mm, dd in zip(yr, mo, dy)]
     return yr, mo, dy, dates
 
 
@@ -1071,12 +995,16 @@ def _read_cmip6_nc(
             lat_coord = (
                 "lat"
                 if "lat" in ds.variables
-                else "latitude" if "latitude" in ds.variables else lat_dim
+                else "latitude"
+                if "latitude" in ds.variables
+                else lat_dim
             )
             lon_coord = (
                 "lon"
                 if "lon" in ds.variables
-                else "longitude" if "longitude" in ds.variables else lon_dim
+                else "longitude"
+                if "longitude" in ds.variables
+                else lon_dim
             )
 
             lat_raw = np.asarray(ds.variables[lat_coord][:], dtype=float)
@@ -1177,14 +1105,6 @@ def _read_cmip6_nc(
     return out.reset_index(drop=True)
 
 
-def _cmip6_cache_path(request: Dict[str, Any]) -> Path:
-    cache_dir = get_cache_dir() / "cmip6"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    key_str = json.dumps(request, sort_keys=True, default=str)
-    digest = hashlib.md5(key_str.encode(), usedforsecurity=False).hexdigest()
-    return cache_dir / f"cmip6_{digest}.zip"
-
-
 def _download_cmip6_single(
     variable: str,
     experiment: str,
@@ -1209,7 +1129,21 @@ def _download_cmip6_single(
         area=area,
     )
 
-    cache_path = _cmip6_cache_path(request)
+    # the key R builds, so both share one archive
+    key = source_cache_key(
+        {
+            "source": "cmip6",
+            "variable": variable,
+            "experiment": experiment,
+            "model": model,
+            "temporal_resolution": temporal_resolution,
+            "years": years,
+            "months": months,
+            "levels": [str(lv) for lv in levels] if levels is not None else None,
+            "area": area,
+        }
+    )
+    cache_path = source_cache_dir("cmip6") / f"{key}.zip"
     with tempfile.TemporaryDirectory(prefix="varunayan_cmip6_") as tmp_dir:
         if use_cache and cache_path.is_file():
             logger.info(
@@ -1218,8 +1152,11 @@ def _download_cmip6_single(
             archive_path = str(cache_path)
         else:
             ensure_cdsapi_config()
-            target_path = os.path.join(
-                tmp_dir, f"cmip6_{model}_{experiment}_{variable}.zip"
+            # download into the cache dir; caching is then a rename
+            target_path = (
+                str(cache_path.with_suffix(f".{os.getpid()}.part"))
+                if use_cache
+                else os.path.join(tmp_dir, f"cmip6_{model}_{experiment}_{variable}.zip")
             )
             last_error: Optional[Exception] = None
             for attempt in range(retry_attempts + 1):
@@ -1238,25 +1175,22 @@ def _download_cmip6_single(
                 except Exception as exc:
                     last_error = exc
                     msg = str(exc)
-                    if re.search(
-                        r"\b401\b|unauthori[sz]ed|authentication", msg, re.IGNORECASE
-                    ):
-                        raise RuntimeError(
+                    if _is_auth_error(msg):
+                        raise CDSAuthError(
                             f"CDS refused credentials: {msg}. "
                             "Check CDS_API_KEY or ~/.cdsapirc."
                         ) from exc
                     if attempt < retry_attempts:
                         time.sleep(5)
             if last_error is not None:
-                raise RuntimeError(
+                Path(target_path).unlink(missing_ok=True)
+                raise CDSRequestFailed(
                     f"CMIP6 download failed for {variable} ({model} / {experiment}): "
                     f"{last_error}"
                 ) from last_error
 
             if use_cache:
-                tmp_cache = cache_path.with_suffix(".tmp")
-                shutil.copy2(target_path, tmp_cache)
-                os.replace(tmp_cache, cache_path)
+                os.replace(target_path, cache_path)
                 archive_path = str(cache_path)
             else:
                 archive_path = target_path
@@ -1264,17 +1198,18 @@ def _download_cmip6_single(
         nc_files = _extract_nc_files(archive_path, tmp_dir)
         start_yr = min(years) if years else None
         end_yr = max(years) if years else None
-        return _read_cmip6_nc(
-            nc_files=nc_files,
-            variable=variable,
-            model=model,
-            experiment=experiment,
-            temporal_resolution=temporal_resolution,
-            convert_units=convert_units,
-            start_year=start_yr,
-            end_year=end_yr,
-            months=months,
-        )
+        with NETCDF_LOCK:
+            return _read_cmip6_nc(
+                nc_files=nc_files,
+                variable=variable,
+                model=model,
+                experiment=experiment,
+                temporal_resolution=temporal_resolution,
+                convert_units=convert_units,
+                start_year=start_yr,
+                end_year=end_yr,
+                months=months,
+            )
 
 
 def _fetch_cmip6(
@@ -1284,26 +1219,29 @@ def _fetch_cmip6(
     convert_units: bool,
     use_cache: bool,
     retry_attempts: int = 3,
+    accumulation: str = "total",
 ) -> pd.DataFrame:
-    frames: List[pd.DataFrame] = []
-    for mdl in parsed["model"]:
-        for exp in parsed["experiment"]:
-            for var in parsed["variables"]:
-                lvls = parsed["levels"] if parsed["requires_level"][var] else None
-                df = _download_cmip6_single(
-                    variable=var,
-                    experiment=exp,
-                    model=mdl,
-                    temporal_resolution=temporal_resolution,
-                    years=parsed["years"],
-                    months=parsed["months"],
-                    levels=lvls,
-                    area=area,
-                    convert_units=convert_units,
-                    use_cache=use_cache,
-                    retry_attempts=retry_attempts,
-                )
-                frames.append(df)
+
+    def fetch(job: Tuple[str, str, str]) -> pd.DataFrame:
+        mdl, exp, var = job
+        return _download_cmip6_single(
+            variable=var,
+            experiment=exp,
+            model=mdl,
+            temporal_resolution=temporal_resolution,
+            years=parsed["years"],
+            months=parsed["months"],
+            levels=parsed["levels"] if parsed["requires_level"][var] else None,
+            area=area,
+            convert_units=convert_units,
+            use_cache=use_cache,
+            retry_attempts=retry_attempts,
+        )
+
+    jobs = product(parsed["model"], parsed["experiment"], parsed["variables"])
+    # an error cancels the requests that have not started
+    with ThreadPoolExecutor(max_workers=CDS_WORKERS) as pool:
+        frames: List[pd.DataFrame] = list(pool.map(fetch, jobs))
 
     has_any_level = any("level" in f.columns for f in frames)
     if has_any_level:
@@ -1316,12 +1254,18 @@ def _fetch_cmip6(
             aligned.append(f)
         frames = aligned
 
-    return pd.concat(frames, ignore_index=True)
-
-
-def _validate_bbox(north: float, south: float, east: float, west: float) -> None:
-    if not (-90.0 <= south < north <= 90.0 and -180.0 <= west < east <= 180.0):
-        raise ValueError("Invalid bounding box coordinates.")
+    out = pd.concat(frames, ignore_index=True)
+    if temporal_resolution == "monthly" and accumulation == "total" and convert_units:
+        # Gregorian month lengths for every calendar
+        acc = out["variable"].isin(_FLUX_VARS).to_numpy()
+        if acc.any():
+            first = pd.to_datetime(
+                {"year": out.loc[acc, "year"], "month": out.loc[acc, "month"], "day": 1}
+            )
+            out.loc[acc, "value"] = (
+                out.loc[acc, "value"].to_numpy() * first.dt.days_in_month.to_numpy()
+            )
+    return out
 
 
 def cmip6_bbox(
@@ -1338,10 +1282,17 @@ def cmip6_bbox(
     months: Optional[Sequence[int]] = None,
     levels: Optional[Union[str, int, Sequence[Union[str, int]]]] = None,
     convert_units: bool = True,
+    accumulation: str = "total",
     use_cache: bool = True,
     retry_attempts: int = 3,
 ) -> pd.DataFrame:
-    """Download CMIP6 projections from Copernicus CDS for a bounding box."""
+    """Download CMIP6 projections from Copernicus CDS for a bounding box.
+
+    With ``temporal_resolution='monthly'``, accumulated fluxes (precipitation,
+    evaporation, snowfall, runoff) are monthly totals in mm
+    (``accumulation='total'``) or mean daily amounts in mm/day
+    (``accumulation='daily_mean'``). Unconverted fluxes stay rates.
+    """
     parsed = _validate_inputs(
         variables,
         experiment,
@@ -1351,10 +1302,11 @@ def cmip6_bbox(
         temporal_resolution,
         months,
         levels,
+        accumulation,
     )
-    _validate_bbox(north, south, east, west)
+    north, south, east, west = validate_bbox(north, south, east, west)
 
-    area = [float(north), float(west), float(south), float(east)]
+    area = [north, west, south, east]
     df = _fetch_cmip6(
         parsed,
         temporal_resolution,
@@ -1362,17 +1314,12 @@ def cmip6_bbox(
         convert_units,
         use_cache,
         retry_attempts=retry_attempts,
+        accumulation=accumulation,
     )
     if df.empty:
         return df
 
-    df = df[
-        (df["latitude"] >= south)
-        & (df["latitude"] <= north)
-        & (df["longitude"] >= west)
-        & (df["longitude"] <= east)
-    ]
-    return df.reset_index(drop=True)
+    return filter_by_bbox(df, north, south, east, west)
 
 
 def cmip6_geojson(
@@ -1386,10 +1333,14 @@ def cmip6_geojson(
     months: Optional[Sequence[int]] = None,
     levels: Optional[Union[str, int, Sequence[Union[str, int]]]] = None,
     convert_units: bool = True,
+    accumulation: str = "total",
     use_cache: bool = True,
     retry_attempts: int = 3,
 ) -> pd.DataFrame:
-    """Download CMIP6 projections from Copernicus CDS for a GeoJSON polygon."""
+    """Download CMIP6 projections from Copernicus CDS for a GeoJSON polygon.
+
+    ``accumulation`` is as in :func:`cmip6_bbox`.
+    """
     parsed = _validate_inputs(
         variables,
         experiment,
@@ -1399,13 +1350,9 @@ def cmip6_geojson(
         temporal_resolution,
         months,
         levels,
+        accumulation,
     )
-    if not os.path.isfile(geojson_file):
-        raise FileNotFoundError(f"GeoJSON file not found: {geojson_file}")
-
-    region = gpd.read_file(geojson_file)
-    if region.crs is not None and region.crs != "EPSG:4326":
-        region = region.to_crs("EPSG:4326")
+    region = read_region(geojson_file)
     xmin, ymin, xmax, ymax = region.total_bounds
     area = [
         min(90.0, float(ymax) + 1.5),
@@ -1421,6 +1368,7 @@ def cmip6_geojson(
         convert_units,
         use_cache,
         retry_attempts=retry_attempts,
+        accumulation=accumulation,
     )
     if df.empty:
         return df
@@ -1440,10 +1388,14 @@ def cmip6_point(
     months: Optional[Sequence[int]] = None,
     levels: Optional[Union[str, int, Sequence[Union[str, int]]]] = None,
     convert_units: bool = True,
+    accumulation: str = "total",
     use_cache: bool = True,
     retry_attempts: int = 3,
 ) -> pd.DataFrame:
-    """Download CMIP6 projections from Copernicus CDS at the nearest grid cell to a point."""
+    """Download CMIP6 projections from Copernicus CDS at the nearest grid cell to a point.
+
+    ``accumulation`` is as in :func:`cmip6_bbox`.
+    """
     parsed = _validate_inputs(
         variables,
         experiment,
@@ -1453,17 +1405,15 @@ def cmip6_point(
         temporal_resolution,
         months,
         levels,
+        accumulation,
     )
-    if not (-90.0 <= latitude <= 90.0 and -180.0 <= longitude <= 180.0):
-        raise ValueError(
-            "Invalid coordinates: latitude must be in [-90, 90] and longitude in [-180, 180]."
-        )
+    latitude, longitude = validate_point(latitude, longitude)
 
     area = [
-        min(90.0, float(latitude) + 3.0),
-        max(-180.0, float(longitude) - 3.0),
-        max(-90.0, float(latitude) - 3.0),
-        min(180.0, float(longitude) + 3.0),
+        min(90.0, latitude + 3.0),
+        max(-180.0, longitude - 3.0),
+        max(-90.0, latitude - 3.0),
+        min(180.0, longitude + 3.0),
     ]
     df = _fetch_cmip6(
         parsed,
@@ -1472,25 +1422,13 @@ def cmip6_point(
         convert_units,
         use_cache,
         retry_attempts=retry_attempts,
+        accumulation=accumulation,
     )
     if df.empty:
         return df
 
-    parts: List[pd.DataFrame] = []
-    for _, grp in df.groupby("model", sort=False):
-        pts = grp[["latitude", "longitude"]].drop_duplicates().reset_index(drop=True)
-        dists = [
-            haversine_km(latitude, longitude, float(plat), float(plon))
-            for plat, plon in zip(
-                pts["latitude"].to_numpy(dtype=float),
-                pts["longitude"].to_numpy(dtype=float),
-            )
-        ]
-        best = pts.iloc[int(np.argmin(dists))]
-        parts.append(
-            grp[
-                (grp["latitude"] == best["latitude"])
-                & (grp["longitude"] == best["longitude"])
-            ]
-        )
+    parts = [
+        nearest_cell(grp, latitude, longitude)
+        for _, grp in df.groupby("model", sort=False)
+    ]
     return pd.concat(parts, ignore_index=True)

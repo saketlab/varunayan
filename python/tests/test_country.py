@@ -1,9 +1,9 @@
 """Country resolution: name/alias/ISO matching against Natural Earth."""
 
-import pytest
 import geopandas as gpd
+import pytest
 
-from varunayan.country import _resolve_country, _ALIASES
+from varunayan.country import _ALIASES, _resolve_country
 
 
 def test_resolve_india():
@@ -77,9 +77,8 @@ def _long_monthly(cells, months):
 
 
 def test_country_temperature_coslat_weighted_and_pivoted():
-    from unittest.mock import patch
-
     import math
+    from unittest.mock import patch
 
     from shapely.geometry import box
 

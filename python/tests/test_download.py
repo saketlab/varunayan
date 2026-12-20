@@ -1,5 +1,4 @@
 import datetime as dt
-import tempfile
 import zipfile
 from unittest.mock import MagicMock, patch
 
@@ -7,7 +6,6 @@ import pandas as pd
 import pytest
 
 import varunayan
-from varunayan.core import cleanup_temp_files
 from varunayan.download import download_era5_pressure_lvl, download_era5_single_lvl
 
 
@@ -31,7 +29,10 @@ def test_download_era5_single_lvl(mock_client: MagicMock):
     )
 
     assert isinstance(result, str)
-    assert result.endswith(".zip")
+    assert result.endswith(".nc")
+    dataset, request = mock_client.return_value.retrieve.call_args[0][:2]
+    assert dataset == "reanalysis-era5-single-levels"
+    assert request["download_format"] == "unarchived"
 
 
 @patch("varunayan.download.era5_downloader.cdsapi.Client")
@@ -54,7 +55,9 @@ def test_download_era5_single_lvl_mo(mock_client: MagicMock):
     )
 
     assert isinstance(result, str)
-    assert result.endswith(".zip")
+    assert result.endswith(".nc")
+    request = mock_client.return_value.retrieve.call_args[0][1]
+    assert request["month"] == [f"{m:02d}" for m in range(1, 13)]
 
 
 @patch("varunayan.download.era5_downloader.cdsapi.Client")
@@ -101,6 +104,11 @@ def test_download_era5_pressure_lvl_mo(mock_client: MagicMock):
 
     assert isinstance(result, str)
     assert result.endswith(".nc")
+    dataset, request = mock_client.return_value.retrieve.call_args[0][:2]
+    assert dataset == "reanalysis-era5-pressure-levels-monthly-means"
+    # the same request format as single levels
+    assert request["product_type"] == ["monthly_averaged_reanalysis"]
+    assert request["data_format"] == "netcdf" and "format" not in request
 
 
 def _fake_timeseries_zip(dataset, request, target):
@@ -147,22 +155,53 @@ def test_era5ify_point_falls_back_to_gridded_download(
     assert mock_process.called and len(df) == 1
 
 
-def test_era5ify_point_timeseries_only_for_hourly_single_level():
-    with pytest.raises(ValueError):
+def test_era5ify_point_timeseries_only_for_sub_monthly_single_level():
+    with pytest.raises(ValueError, match="use_timeseries_api"):
         varunayan.era5ify_point(
             "ts", ["2m_temperature"], "2023-01-01", "2023-01-02", 19.0, 72.0,
-            frequency="daily", use_timeseries_api=True,
+            frequency="monthly", use_timeseries_api=True,
         )  # fmt: skip
 
 
-def test_cleanup_temp_files_removes_only_this_requests_files(tmp_path, monkeypatch):
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    own = ["ts.zip", "ts.nc", "ts_chunk2.zip", "ts", "ts_chunk2"]
-    other = ["com.apple.LiveEntityService", "ts_other", "xts.zip", "ts_chunkX"]
-    for name in own + other:
-        path = tmp_path / name
-        path.mkdir() if "." not in name else path.write_text("x")
-    geojson = tmp_path / "ts_temp_geojson.json"
-    geojson.write_text("{}")
-    cleanup_temp_files("ts", str(geojson))
-    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(other)
+def _fake_daily_timeseries(dataset, request, target):
+    # tp at 00:00 is the hour before, so the day needs 00:00 of the next day
+    assert request["date"] == ["2023-01-01/2023-01-02"]
+    csv = (
+        "valid_time,t2m,tp,latitude,longitude\n"
+        "2023-01-01 00:00:00,300.15,0.005,19.0,72.75\n"
+        "2023-01-01 01:00:00,299.15,0.001,19.0,72.75\n"
+        "2023-01-02 00:00:00,298.15,0.002,19.0,72.75\n"
+    )
+    with zipfile.ZipFile(target, "w") as z:
+        z.writestr("series.csv", csv)
+
+
+@patch("varunayan.download.era5_downloader.cdsapi.Client")
+def test_era5ify_point_daily_takes_01_to_00(mock_client: MagicMock):
+    mock_client.return_value.retrieve.side_effect = _fake_daily_timeseries
+    df = varunayan.era5ify_point(
+        "ts", ["2m_temperature", "total_precipitation"],
+        "2023-01-01", "2023-01-01", 19.07, 72.87, frequency="daily",
+    )  # fmt: skip
+    by_var = dict(zip(df["variable"], df["value"].round(6)))
+    # t2m from 00:00 and 01:00 of the day; tp from 01:00 and 00:00 of the next
+    assert by_var == {"t2m": 26.5, "tp": 3.0}
+    assert list(df["datetime"].astype(str).unique()) == ["2023-01-01"]
+
+
+@patch("varunayan.download.era5_downloader.cdsapi.Client")
+def test_hourly_request_lists_exact_dates(mock_client):
+    download_era5_single_lvl(
+        "r",
+        ["2m_temperature"],
+        dt.datetime(2019, 12, 15),
+        dt.datetime(2020, 2, 15),
+        20.0,
+        70.0,
+        10.0,
+        80.0,
+    )
+    request = mock_client.return_value.retrieve.call_args[0][1]
+    assert "day" not in request and "year" not in request
+    assert request["date"][0] == "2019-12-15" and request["date"][-1] == "2020-02-15"
+    assert len(request["date"]) == 63

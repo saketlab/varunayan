@@ -36,6 +36,12 @@
   6371 * 2 * asin(sqrt(a))
 }
 
+.nearest_by_km <- function(data, lat, lon) {
+  pts <- unique(data[, c("latitude", "longitude"), drop = FALSE])
+  best <- pts[which.min(.km(lat, lon, pts$latitude, pts$longitude)), ]
+  data[data$latitude == best$latitude & data$longitude == best$longitude, , drop = FALSE]
+}
+
 .live_get_json <- function(url, query = list()) {
   .live_try(.request_json(url, query, .live_timeout))
 }

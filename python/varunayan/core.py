@@ -3,21 +3,27 @@ import logging
 import math
 import os
 import re
-import shutil
 import tempfile
 import time
 import warnings
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-import numpy as np
 import geopandas as gpd
+import numpy as np
 import pandas as pd
 import xarray as xr
 from shapely.geometry import Point, shape
 from shapely.ops import unary_union
 
-from .config import ensure_cdsapi_config, set_v_config
+from .cache import (
+    get_cache_dir,
+    load_cached_frame,
+    save_cached_frame,
+    source_cache_key,
+)
+from .config import CDSAuthError, ensure_cdsapi_config, set_v_config
 from .download import (
     download_era5_pressure_lvl,
     download_era5_single_lvl,
@@ -32,12 +38,19 @@ from .processing import (
     set_v_file_han,
     sum_vars,
 )
-from .processing.grid_output import to_long_grid
+from .processing.grid_output import (
+    check_accumulation,
+    to_long_grid,
+)
+from .processing.variable_lists import (
+    MONTHLY_MEANS_UNSUPPORTED,
+    exclude_cols,
+    get_aggregation_method,
+    is_period_var,
+)
 from .util import (
     Colors,
     convert_to_geojson,
-    create_geojson_from_bbox,
-    create_temp_geojson,
     get_bounding_box,
     get_logger,
     is_valid_geojson,
@@ -65,19 +78,42 @@ class ProcessingParams:
     south: Optional[float] = None
     east: Optional[float] = None
     west: Optional[float] = None
-    geojson_file: Optional[str] = None
     geojson_data: Optional[Dict[str, Any]] = None
     convert_units: bool = True
+    accumulation: str = "total"
+    use_cache: bool = True
     level: str = "union"
     failed_chunks: Optional[List[str]] = None
+    # set on each chunk: "monthly" (monthly means), "hourly" or "daily" (statistics)
+    product: str = "hourly"
+    statistic: Optional[str] = None
+
+    @property
+    def shift(self) -> bool:
+        """Whether period-ending values move back an hour."""
+        return _needs_shift(self.product, self.frequency, self.variables)
 
 
-class CDSAuthError(RuntimeError):
-    """CDS refused the credentials; retrying or moving on cannot help."""
+class CDSRequestFailed(RuntimeError):
+    """CDS refused a request, or every attempt to download it failed."""
+
+
+class CDSRequestTooLarge(RuntimeError):
+    """CDS refused the request as too large; a smaller request can succeed."""
+
+
+def _is_queue_full(message: str) -> bool:
+    """CDS refuses a request while the user has too many queued for the dataset."""
+    return "Maximum number queued requests" in message
+
+
+def _is_size_error(message: str) -> bool:
+    return bool(re.search(r"cost limits|too large", message, re.I))
 
 
 def _is_auth_error(message: str) -> bool:
-    return bool(re.search(r"\b401\b|unauthori[sz]ed|authentication", message, re.I))
+    pattern = r"\b401\b|unauthori[sz]ed|authentication|incomplete configuration file"
+    return bool(re.search(pattern, message, re.I))
 
 
 def set_verbosity(verbosity: int) -> None:
@@ -111,14 +147,13 @@ def set_verbosity(verbosity: int) -> None:
 def download_with_retry(
     download_func: Callable[..., Optional[str]],
     params: ProcessingParams,
-    chunk_id: Optional[str] = None,
 ) -> Optional[str]:
     """Generic download function with retry logic"""
     max_retries = 5
     retry_delay = 30
 
     download_args = {
-        "request_id": chunk_id or params.request_id,
+        "request_id": params.request_id,
         "variables": params.variables,
         "start_date": params.start_date,
         "end_date": params.end_date,
@@ -127,8 +162,13 @@ def download_with_retry(
         "south": params.south,
         "east": params.east,
         "resolution": params.resolution,
-        "frequency": params.frequency,
+        "frequency": "monthly" if params.product == "monthly" else "hourly",
+        "use_cache": params.use_cache,
+        "statistic": params.statistic,
     }
+    # a shifted chunk needs 00:00 of the next day
+    if params.shift:
+        download_args["end_date"] = params.end_date + dt.timedelta(days=1)
 
     if download_func == download_era5_pressure_lvl:
         download_args["pressure_levels"] = params.pressure_levels
@@ -143,6 +183,8 @@ def download_with_retry(
                 f"  {Colors.GREEN}✓ Download completed: {download_file}{Colors.RESET}"
             )
             return download_file
+        except CDSAuthError:
+            raise
         except Exception as e:
             error_msg = str(e)
             logger.error(
@@ -154,6 +196,11 @@ def download_with_retry(
                     f"CDS refused the credentials: {error_msg}. Check CDS_API_KEY "
                     "or ~/.cdsapirc."
                 ) from e
+            if _is_size_error(error_msg):
+                raise CDSRequestTooLarge(error_msg) from e
+            # the caller downloads hourly data in its place
+            if params.product == "daily" and _is_queue_full(error_msg):
+                raise CDSRequestFailed(error_msg) from e
 
             if attempt < max_retries:
                 time.sleep(retry_delay)
@@ -161,100 +208,271 @@ def download_with_retry(
                 logger.error(
                     f"  {Colors.RED}✗ All {max_retries + 1} download attempts failed{Colors.RESET}"
                 )
-                raise e
+                # as in R: a generic failure of a long request is taken as size
+                span = (params.end_date - params.start_date).days
+                if "Request has failed" in error_msg and span > 400:
+                    raise CDSRequestTooLarge(error_msg) from e
+                raise CDSRequestFailed(error_msg) from e
 
     raise RuntimeError("Download failed after maximum retries")
 
 
+# fields (variable x time step x level) per request
+CDS_FIELD_LIMIT_HOURLY = 120_000
+CDS_FIELD_LIMIT_MONTHLY = 10_000
+CDS_WORKERS = 3
+
+
+def _monthly_means(params: ProcessingParams) -> bool:
+    """Monthly or yearly data, and the monthly-means product has every variable."""
+    return params.frequency in ("monthly", "yearly") and not (
+        MONTHLY_MEANS_UNSUPPORTED & set(params.variables)
+    )
+
+
+DAILY_STATISTICS = {
+    "sum": "daily_sum",
+    "max": "daily_maximum",
+    "min": "daily_minimum",
+    "mean": "daily_mean",
+}
+
+
+def _chunk_size(params: ProcessingParams) -> int:
+    """Years (monthly means) or days per CDS request, as in R.
+
+    90% of the CDS limit; at most a year of days, so long requests run side by side.
+    """
+    n = max(len(params.variables), 1) * max(len(params.pressure_levels or []), 1)
+    if _monthly_means(params):
+        years = int(CDS_FIELD_LIMIT_MONTHLY * 0.9) // (n * 12)
+        return max(min(years, 30), 1)
+    return min(max(int(CDS_FIELD_LIMIT_HOURLY * 0.9) // (n * 24), 1), 366)
+
+
+def _needs_shift(product: str, frequency: str, variables: List[str]) -> bool:
+    """Hourly data aggregated to days or longer; as R's .needs_shift()."""
+    return (
+        product == "hourly"
+        and frequency != "hourly"
+        and any(is_period_var(v) for v in variables)
+    )
+
+
+def _era5_chunks(params: ProcessingParams) -> List[ProcessingParams]:
+    """Chunks of a request, as R's .era5_chunks().
+
+    A monthly chunk is whole years or months of one year: CDS takes every
+    year x month pair.
+    """
+    start, end = params.start_date, params.end_date
+    one_day = dt.timedelta(days=1)
+
+    def chunk(
+        v: List[str],
+        product: str,
+        s: dt.datetime,
+        e: dt.datetime,
+        statistic: Optional[str] = None,
+    ) -> ProcessingParams:
+        return replace(
+            params,
+            variables=v,
+            start_date=s,
+            end_date=e,
+            product=product,
+            statistic=statistic,
+        )
+
+    def days_in(
+        v: List[str],
+        product: str,
+        s: dt.datetime,
+        e: dt.datetime,
+        statistic: Optional[str] = None,
+    ) -> List[ProcessingParams]:
+        days = _chunk_size(replace(params, variables=v, frequency="hourly"))
+        out = []
+        while s <= e:
+            chunk_end = min(s + dt.timedelta(days=days - 1), e)
+            out.append(chunk(v, product, s, chunk_end, statistic))
+            s = chunk_end + one_day
+        return out
+
+    if params.frequency in ("daily", "weekly") and params.resolution == 0.25:
+        groups: Dict[str, List[str]] = {}
+        for v in params.variables:
+            stat = DAILY_STATISTICS[get_aggregation_method(v)]
+            groups.setdefault(stat, []).append(v)
+        # a request covers one year
+        return [
+            c
+            for stat in sorted(groups)
+            for y in range(start.year, end.year + 1)
+            for c in days_in(
+                groups[stat],
+                "daily",
+                max(start, dt.datetime(y, 1, 1)),
+                min(end, dt.datetime(y, 12, 31)),
+                stat,
+            )
+        ]
+
+    monthly = params.frequency in ("monthly", "yearly")
+    hourly_vars = [
+        v for v in params.variables if not monthly or v in MONTHLY_MEANS_UNSUPPORTED
+    ]
+    monthly_vars = [v for v in params.variables if v not in hourly_vars]
+    chunks: List[ProcessingParams] = []
+
+    if monthly_vars:
+        sy, ey = start.year, end.year
+        if sy == ey:
+            chunks.append(chunk(monthly_vars, "monthly", start, end))
+        else:
+            first = sy + 1 if start.month > 1 else sy
+            last = ey - 1 if end.month < 12 else ey
+            years = _chunk_size(replace(params, variables=monthly_vars))
+            if first > sy:
+                chunks.append(
+                    chunk(monthly_vars, "monthly", start, dt.datetime(sy, 12, 31))
+                )
+            for y in range(first, last + 1, years):
+                y_end = dt.datetime(min(y + years - 1, last), 12, 31)
+                chunks.append(
+                    chunk(monthly_vars, "monthly", dt.datetime(y, 1, 1), y_end)
+                )
+            if last < ey:
+                chunks.append(
+                    chunk(monthly_vars, "monthly", dt.datetime(ey, 1, 1), end)
+                )
+
+    if hourly_vars:
+        chunks.extend(days_in(hourly_vars, "hourly", start, end))
+    return chunks
+
+
+def _to_period_start(
+    df: pd.DataFrame, start: dt.datetime, end: dt.datetime, shift: bool = True
+) -> pd.DataFrame:
+    """Move period-ending values back an hour and keep the days start..end.
+
+    A day then runs 01:00 to 00:00, as in ECMWF's daily statistics. As R's
+    .to_period_start(), on the wide grid.
+    """
+    ids = [
+        c
+        for c in ("valid_time", "latitude", "longitude", "pressure_level")
+        if c in df.columns
+    ]
+    period = [c for c in df.columns if shift and is_period_var(str(c))]
+    if period:
+        moved = df[ids + period].assign(
+            valid_time=df["valid_time"] - pd.Timedelta(hours=1)
+        )
+        rest = df.drop(columns=period)
+        rest_vars = [c for c in rest.columns if c not in ids and c not in exclude_cols]
+        df = pd.concat([rest, moved] if rest_vars else [moved], ignore_index=True)
+    day = pd.to_datetime(df["valid_time"]).dt.normalize()
+    return pd.DataFrame(df[(day >= pd.Timestamp(start)) & (day <= pd.Timestamp(end))])
+
+
+def _split_chunk(
+    start: dt.datetime, end: dt.datetime, monthly: bool, depth: int
+) -> List[Tuple[dt.datetime, dt.datetime]]:
+    """Halves of a chunk that CDS refused as too large, as R's .split_chunk().
+
+    Whole years split at a year, one year at a month, hourly data at a day.
+    """
+    span = (end - start).days
+    if depth > 6 or (not monthly and span < 30):
+        raise ValueError(
+            f"The request is still too large after the split to {span} days "
+            f"(depth {depth}). Decrease the area or the resolution."
+        )
+    mid = start + dt.timedelta(days=span // 2)
+    if monthly and end.year > start.year:
+        mid = dt.datetime(start.year + (end.year - start.year + 1) // 2, 1, 1)
+    elif monthly:
+        mid = dt.datetime(mid.year, mid.month, 1)
+        if mid <= start:
+            mid = dt.datetime(start.year + start.month // 12, start.month % 12 + 1, 1)
+    if not start < mid <= end:
+        raise ValueError(
+            f"Cannot divide the range {start:%Y-%m-%d} to {end:%Y-%m-%d} more. "
+            "Decrease the area or the resolution."
+        )
+    return [(start, mid - dt.timedelta(days=1)), (mid, end)]
+
+
 def process_time_chunks(
     params: ProcessingParams,
-    download_func: Callable[..., Optional[str]],
-    process_func: Callable[
-        [ProcessingParams, Optional[int], Optional[int]], Optional[pd.DataFrame]
-    ],
+    process_func: Callable[[ProcessingParams], Optional[pd.DataFrame]],
 ) -> Optional[pd.DataFrame]:
-    """Handle time-based chunking of downloads and processing"""
-    use_monthly = params.frequency in ["monthly", "yearly"]
+    """Download and process the chunks of a request, CDS_WORKERS at a time.
 
-    if use_monthly:
-        max_per_chunk = 100  # months
-        total_units = (
-            (params.end_date.year - params.start_date.year) * 12
-            + (params.end_date.month - params.start_date.month)
-            + 1
+    A chunk CDS refuses as too large is split in two. A failed chunk is left
+    out with a warning; an authentication failure stops the run.
+    """
+    chunks = _era5_chunks(params)
+    total = len(chunks)
+
+    def run(p: ProcessingParams, depth: int = 0) -> List[pd.DataFrame]:
+        try:
+            df = process_func(p)
+            return [] if df is None else [df]
+        except CDSRequestTooLarge:
+            halves = _split_chunk(
+                p.start_date, p.end_date, p.product == "monthly", depth
+            )
+            logger.info(
+                f"The chunk {p.start_date:%Y-%m-%d} to {p.end_date:%Y-%m-%d} is too "
+                f"large; it is split at {halves[1][0]:%Y-%m-%d}"
+            )
+            return [
+                df
+                for s, e in halves
+                for df in run(replace(p, start_date=s, end_date=e), depth + 1)
+            ]
+        except CDSRequestFailed as e:
+            if p.product != "daily":
+                raise
+            logger.warning(
+                f"CDS did not run the daily statistics ({e}); downloading hourly data"
+            )
+            return run(replace(p, product="hourly", statistic=None), depth)
+
+    if total == 1:
+        frames = run(chunks[0])
+        return pd.concat(frames, ignore_index=True) if frames else None
+
+    for i, p in enumerate(chunks, 1):
+        logger.info(
+            f"{Colors.CYAN}CHUNK {i}/{total}{Colors.RESET}: "
+            f"{p.start_date:%Y-%m-%d} to {p.end_date:%Y-%m-%d}, "
+            f"{', '.join(p.variables)}"
         )
-    else:
-        max_per_chunk = 14  # days
-        total_units = (params.end_date - params.start_date).days + 1
 
-    needs_chunking = total_units > max_per_chunk
     all_data: List[pd.DataFrame] = []
     failed_chunks: List[str] = []
-
-    if not needs_chunking:
-        return process_func(params, 1, 1)
-
-    # Chunked processing
-    current_date = params.start_date
-    chunk_number = 1
-    total_chunks = math.ceil(total_units / max_per_chunk)
-
-    while current_date <= params.end_date:
-        chunk_params = ProcessingParams(**params.__dict__)
-
-        # Calculate chunk dates
-        if use_monthly:
-            chunk_end_year = current_date.year + (
-                (current_date.month - 1 + max_per_chunk - 1) // 12
-            )
-            chunk_end_month = ((current_date.month - 1 + max_per_chunk - 1) % 12) + 1
-            next_month = dt.datetime(
-                chunk_end_year, chunk_end_month, 28
-            ) + dt.timedelta(days=4)
-            chunk_end = min(
-                next_month - dt.timedelta(days=next_month.day), params.end_date
-            )
-        else:
-            chunk_end = min(
-                current_date + dt.timedelta(days=max_per_chunk - 1), params.end_date
-            )
-
-        chunk_msg = (
-            f"{Colors.CYAN}PROCESSING CHUNK {chunk_number}/{total_chunks}{Colors.RESET}\n"
-            f"Date Range: {current_date.strftime('%Y-%m-%d')} to {chunk_end.strftime('%Y-%m-%d')}\n"
-            f"Variables:  {', '.join(params.variables)}"
-        )
-        if params.pressure_levels:
-            chunk_msg += f"\nLevels:     {', '.join(params.pressure_levels)}"
-        logger.info(chunk_msg)
-
-        chunk_params.start_date = current_date
-        chunk_params.end_date = chunk_end
-
-        start_time = time.time()
-        elapsed = 0.0
-        try:
-            chunk_data = process_func(chunk_params, chunk_number, total_chunks)
-            elapsed = time.time() - start_time
-            logger.info(
-                f"{Colors.GREEN}✓ Chunk completed in {elapsed:.1f} seconds{Colors.RESET}"
-            )
-            if chunk_data is not None:
-                all_data.append(chunk_data)
-        except CDSAuthError:
-            raise
-        except Exception as e:
-            logger.error(
-                f"  {Colors.RED}✗ Error processing chunk {chunk_number}: {e}{Colors.RESET}"
-            )
-            failed_chunks.append(f"{current_date:%Y-%m-%d} to {chunk_end:%Y-%m-%d}")
-
-        # Prepare for next chunk
-        chunk_number += 1
-        current_date = chunk_end + dt.timedelta(days=1)
-
-        if chunk_number <= total_chunks and elapsed > 1:
-            time.sleep(2)  # Brief rate limiting between substantial chunks
+    # CDS takes daily statistics one request at a time
+    workers = 1 if any(p.product == "daily" for p in chunks) else CDS_WORKERS
+    with ThreadPoolExecutor(max_workers=min(workers, total)) as pool:
+        futures = [pool.submit(run, p) for p in chunks]
+        for i, (p, future) in enumerate(zip(chunks, futures), 1):
+            try:
+                all_data.extend(future.result())
+            except CDSAuthError:
+                for f in futures:
+                    f.cancel()
+                raise
+            except Exception as e:
+                logger.error(
+                    f"  {Colors.RED}✗ Error processing chunk {i}: {e}{Colors.RESET}"
+                )
+                failed_chunks.append(
+                    f"{p.start_date:%Y-%m-%d} to {p.end_date:%Y-%m-%d}"
+                )
 
     if not all_data:
         raise ValueError("No data was successfully processed from any chunk")
@@ -262,7 +480,7 @@ def process_time_chunks(
     if failed_chunks:
         params.failed_chunks = failed_chunks
         warnings.warn(
-            f"The result is missing {len(failed_chunks)} of {total_chunks} chunks: "
+            f"The result is missing {len(failed_chunks)} of {total} chunks: "
             + "; ".join(failed_chunks),
             stacklevel=2,
         )
@@ -271,47 +489,33 @@ def process_time_chunks(
 
 
 # pyright: reportUnknownMemberType=false
-def process_era5_data(
-    params: ProcessingParams, chunk_info: Optional[Tuple[int, int]] = None
-) -> Optional[pd.DataFrame]:
-    """Core processing function for both single and pressure level data"""
-    chunk_number, total_chunks = chunk_info or (1, 1)
-
+def process_era5_data(params: ProcessingParams) -> Optional[pd.DataFrame]:
+    """Download one chunk and return its wide grid, trimmed to the region and dates."""
     download_func = (
         download_era5_pressure_lvl
         if params.pressure_levels
         else download_era5_single_lvl
     )
 
-    chunk_id = (
-        f"{params.request_id}_chunk{chunk_number}"
-        if total_chunks > 1
-        else params.request_id
-    )
-    download_file = download_with_retry(download_func, params, chunk_id)
+    download_file = download_with_retry(download_func, params)
+    if download_file is None:
+        raise ValueError("No valid datasets were processed")
 
-    nc_files: List[str] = []
-    if download_file is not None:
-        nc_files = extract_download(download_file)
     datasets: List[xr.Dataset] = []
-
-    logger.info("\nProcessing downloaded data:")
-    logger.info(f"- Found {len(nc_files)} file(s)")
-
-    for i, nc_file in enumerate(nc_files, 1):
-        if not nc_file.lower().endswith(".nc"):
-            continue
-        logger.debug(
-            f"  Processing file {i}/{len(nc_files)}: {os.path.basename(nc_file)}"
-        )
-        try:
-            ds: xr.Dataset = xr.open_dataset(nc_file)
-            logger.debug(f"  ✓ Loaded: Dimensions: {ds.sizes}")
-            datasets.append(ds)
-        except Exception as e:
-            logger.error(
-                f"    {Colors.RED}✗ Error processing {nc_file}: {e}{Colors.RESET}"
-            )
+    with tempfile.TemporaryDirectory() as tmp:
+        for nc_file in extract_download(download_file, tmp):
+            if not nc_file.lower().endswith(".nc"):
+                continue
+            try:
+                # loaded into memory, so the extracted files can go
+                with xr.open_dataset(nc_file) as ds:
+                    datasets.append(ds.load())
+            except Exception as e:
+                logger.error(
+                    f"    {Colors.RED}✗ Error processing {nc_file}: {e}{Colors.RESET}"
+                )
+    if not _in_cache(download_file) and os.path.exists(download_file):
+        os.remove(download_file)
 
     if not datasets:
         raise ValueError("No valid datasets were processed")
@@ -322,10 +526,10 @@ def process_era5_data(
         df = filter_netcdf_by_shapefile(merged_ds, params.geojson_data, None)
     else:
         df = merged_ds.to_dataframe().reset_index()
-        # The download area is snapped outward to the grid; keep the bbox.
         north, south = params.north, params.south
         east, west = params.east, params.west
         if None not in (north, south, east, west):
+            # The download area is snapped outward to the grid; keep the bbox.
             eps = 1e-6
             df = df[
                 df["latitude"].between(float(south) - eps, float(north) + eps)  # type: ignore[arg-type]
@@ -335,21 +539,47 @@ def process_era5_data(
     dup_cols = ["valid_time", "latitude", "longitude"]
     if params.pressure_levels:
         dup_cols.append("pressure_level")
-
-    initial_rows = len(df)
     df = df.drop_duplicates(subset=dup_cols)
-    if initial_rows - len(df) > 0:
-        logger.debug(
-            f"  {Colors.YELLOW}✓ Removed {initial_rows - len(df)} duplicate rows{Colors.RESET}"
-        )
 
-    # Remove rows with dates outside the requested range
+    if params.product != "monthly":
+        return _to_period_start(df, params.start_date, params.end_date, params.shift)
+    # monthly means are stamped on the first of the month
+    first = params.start_date.replace(day=1)
     df = df[
-        (df["valid_time"] >= pd.Timestamp(params.start_date))
-        & (df["valid_time"] <= pd.Timestamp(params.end_date + dt.timedelta(days=1)))
+        (df["valid_time"] >= pd.Timestamp(first))
+        & (df["valid_time"] < pd.Timestamp(params.end_date + dt.timedelta(days=1)))
     ]
-
     return pd.DataFrame(df)
+
+
+def _process_to_months(params: ProcessingParams) -> Optional[pd.DataFrame]:
+    """process_era5_data(), with hourly maxima and minima reduced to months.
+
+    Keeps long monthly and yearly requests out of memory.
+    """
+    df = process_era5_data(params)
+    if df is None or params.product != "hourly":
+        return df
+    keys = ["valid_time", "latitude", "longitude"]
+    if "pressure_level" in df.columns:
+        keys.append("pressure_level")
+    how = {
+        c: get_aggregation_method(str(c))
+        for c in df.columns
+        if c not in keys and c not in exclude_cols
+    }
+    # only maxima and minima give the same result in two steps
+    if not how or not set(how.values()) <= {"max", "min"}:
+        return df
+    month = df["valid_time"].dt.to_period("M").dt.start_time
+    return pd.DataFrame(
+        df.assign(valid_time=month).groupby(keys, as_index=False).agg(how)
+    )
+
+
+def _in_cache(path: str) -> bool:
+    root = os.path.realpath(get_cache_dir())
+    return os.path.realpath(path).startswith(root + os.sep)
 
 
 def aggregate_and_save(
@@ -360,7 +590,9 @@ def aggregate_and_save(
         f"{Colors.BLUE}AGGREGATING DATA ({params.frequency.upper()}){Colors.RESET}"
     )
     start_time = time.time()
-    result = to_long_grid(df, params.frequency, params.convert_units)
+    result = to_long_grid(
+        df, params.frequency, params.convert_units, params.accumulation, dropna=True
+    )
     logger.info(f"Aggregation completed in:   {time.time() - start_time:.2f} seconds")
 
     if params.level == "feature" and params.geojson_data:
@@ -431,18 +663,17 @@ def save_results(
 
 def process_era5(params: ProcessingParams, save_raw: bool) -> pd.DataFrame:
     """Main entry point for ERA5 processing"""
-    ensure_cdsapi_config()
     total_start_time = time.time()
 
     print_processing_header(params)
 
     validate_inputs(params)
 
-    if params.geojson_file and not params.geojson_data:
-        params.geojson_data = load_and_validate_geojson(params.geojson_file)
-
-    if params.geojson_data and not (
-        params.north and params.south and params.east and params.west
+    if params.geojson_data and None in (
+        params.north,
+        params.south,
+        params.east,
+        params.west,
     ):
         params.west, params.south, params.east, params.north = get_bounding_box(
             params.geojson_data
@@ -456,24 +687,48 @@ def process_era5(params: ProcessingParams, save_raw: bool) -> pd.DataFrame:
 
     print_processing_strategy(params)
 
+    to_months = params.frequency in ("monthly", "yearly") and not save_raw
     processed_df = process_time_chunks(
-        params,
-        (
-            download_era5_pressure_lvl
-            if params.pressure_levels
-            else download_era5_single_lvl
-        ),
-        lambda p, cn, tc: process_era5_data(
-            p, (cn, tc) if cn is not None and tc is not None else None
-        ),
+        params, _process_to_months if to_months else process_era5_data
     )
 
     if processed_df is None:
         raise ValueError("No valid data processed during chunking.")
-
     final_result = aggregate_and_save(params, processed_df, save_raw)
     print_processing_footer(params, final_result, total_start_time)
     return final_result
+
+
+def _era5_point_series(
+    variables: List[str],
+    start: dt.datetime,
+    end: dt.datetime,
+    lat: float,
+    lon: float,
+    use_cache: bool,
+) -> pd.DataFrame:
+    """Unconverted hourly point series; one entry, shared with R, serves both units."""
+    key = source_cache_key(
+        {
+            "source": "era5",
+            "kind": "timeseries",
+            "variables": sorted(variables),
+            "start": start.strftime("%Y-%m-%d"),
+            "end": end.strftime("%Y-%m-%d"),
+            "latitude": lat,
+            "longitude": lon,
+        }
+    )
+    cached = load_cached_frame(key) if use_cache else None
+    if cached is not None:
+        always_logger.info("Using cached ERA5 time series")
+        return cached
+    ensure_cdsapi_config()
+    wide = download_era5_timeseries(variables, start, end, lat, lon)
+    series = to_long_grid(wide, "hourly", False)
+    if use_cache:
+        save_cached_frame(key, series)
+    return series
 
 
 def print_processing_header(params: ProcessingParams) -> None:
@@ -493,8 +748,6 @@ def print_processing_header(params: ProcessingParams) -> None:
     )
     always_logger.info(f"Frequency: {params.frequency}")
     always_logger.info(f"Resolution: {params.resolution}°")
-    if params.geojson_file:
-        always_logger.info(f"GeoJSON File: {params.geojson_file}")
 
 
 def validate_inputs(params: ProcessingParams) -> None:
@@ -505,20 +758,7 @@ def validate_inputs(params: ProcessingParams) -> None:
         raise ValueError("Start date cannot be after end date")
     if params.dataset_type == "pressure" and not params.pressure_levels:
         raise ValueError("pressure_levels must be provided for pressure level data")
-    if params.geojson_file and not os.path.exists(params.geojson_file):
-        raise FileNotFoundError(f"GeoJSON file not found: {params.geojson_file}")
     logger.info(f"{Colors.GREEN}✓ All inputs validated successfully{Colors.RESET}")
-
-
-def load_and_validate_geojson(geojson_file: str) -> Dict[str, Any]:
-    """Load and validate GeoJSON file"""
-    logger.debug("\n--- Loading GeoJSON File ---")
-    geojson_data = load_json_with_encoding(geojson_file)
-    if not is_valid_geojson(geojson_data):
-        geojson_data = convert_to_geojson(geojson_data)
-    logger.debug(f"{Colors.GREEN}✓ GeoJSON loaded successfully{Colors.RESET}")
-
-    return geojson_data
 
 
 def print_bounding_box(params: ProcessingParams) -> None:
@@ -529,37 +769,16 @@ def print_bounding_box(params: ProcessingParams) -> None:
     logger.info(f"  South: {params.south:.4f}°")
     logger.info(f"  East:  {params.east:.4f}°")
     logger.info(f"  West:  {params.west:.4f}°")
-    if params.north and params.south and params.east and params.west:
-        logger.info(
-            f"  Area:  {abs(params.east - params.west):.4f}° × {abs(params.north - params.south):.4f}°"
-        )
+    n, s, e, w = params.north, params.south, params.east, params.west
+    if n is not None and s is not None and e is not None and w is not None:
+        logger.info(f"  Area:  {abs(e - w):.4f}° × {abs(n - s):.4f}°")
 
 
 def print_processing_strategy(params: ProcessingParams) -> None:
     """Print processing strategy information"""
     logger.debug("\n--- Processing Strategy ---")
-    use_monthly = params.frequency in ["monthly", "yearly"]
-    logger.debug(f"Using monthly dataset: {use_monthly}")
-
-    if use_monthly:
-        total_units = (
-            (params.end_date.year - params.start_date.year) * 12
-            + (params.end_date.month - params.start_date.month)
-            + 1
-        )
-        max_per_chunk = 100
-    else:
-        total_units = (params.end_date - params.start_date).days + 1
-        max_per_chunk = 14
-
-    needs_chunking = total_units > max_per_chunk
-    logger.debug(
-        f"Total {'months' if use_monthly else 'days'} to process: {total_units}"
-    )
-    logger.debug(
-        f"Max {'months' if use_monthly else 'days'} per chunk: {max_per_chunk}"
-    )
-    logger.debug(f"Needs chunking: {needs_chunking}")
+    logger.debug(f"Using monthly dataset: {_monthly_means(params)}")
+    logger.debug(f"CDS requests: {len(_era5_chunks(params))}")
 
 
 def calculate_map_dimensions(
@@ -672,8 +891,11 @@ _OUTPUT_DOC = """
         ``latitude``, ``longitude`` (and ``pressure_level`` for pressure-level
         data), ``variable`` and ``value``. Monthly data also has ``year`` and
         ``month``; yearly data has ``year``. Accumulated variables such as
-        precipitation are totals for the period. When ``convert_units`` is
-        True, temperatures are in Celsius and precipitation is in mm.
+        precipitation are totals for the period. A day runs from 01:00 to
+        00:00 UTC of the next day for totals, maxima and minima, and from
+        00:00 to 23:00 for other variables, as in ECMWF's daily statistics.
+        When ``convert_units`` is True, temperatures are in Celsius and
+        precipitation is in mm.
 """
 
 
@@ -691,6 +913,8 @@ def era5ify_geojson(
     verbosity: int = 0,
     save_raw: bool = False,
     convert_units: bool = True,
+    accumulation: str = "total",
+    use_cache: bool = True,
     level: str = "union",
     dist_features: Optional[List[str]] = None,
 ) -> pd.DataFrame:
@@ -709,6 +933,10 @@ def era5ify_geojson(
         verbosity: 0 (quiet), 1 (info) or 2 (debug).
         save_raw: Also save the downloaded grid as a CSV file.
         convert_units: Return Celsius and mm in place of Kelvin and metres.
+        accumulation: For accumulated variables (precipitation, evaporation,
+            radiation) at daily or coarser frequency: 'total' (sum over each
+            period) or 'daily_mean' (mean daily amount, for example mm/day).
+        use_cache: Reuse the downloaded grid for an identical request.
         level: 'union' gives one row for each grid cell inside the union of
             the features. 'feature' gives one row for each feature (for
             example each district), with the mean of the cells inside it and
@@ -723,6 +951,7 @@ def era5ify_geojson(
     if level not in ("union", "feature"):
         raise ValueError("level must be 'union' or 'feature'")
 
+    check_accumulation(accumulation)
     start_dt = parse_date(start_date)
     end_dt = parse_date(end_date)
     set_verbosity(verbosity)
@@ -732,26 +961,22 @@ def era5ify_geojson(
     geojson_data = (
         json_data if is_valid_geojson(json_data) else convert_to_geojson(json_data)
     )
-    temp_geojson_file = create_temp_geojson(geojson_data, request_id)
-
-    try:
-        params = ProcessingParams(
-            request_id=request_id,
-            variables=variables,
-            start_date=start_dt,
-            end_date=end_dt,
-            frequency=frequency,
-            resolution=resolution,
-            dataset_type=dataset_type,
-            pressure_levels=pressure_levels if dataset_type == "pressure" else None,
-            geojson_file=temp_geojson_file,
-            geojson_data=geojson_data,
-            convert_units=convert_units,
-            level=level,
-        )
-        return process_era5(params, save_raw)
-    finally:
-        cleanup_temp_files(request_id, temp_geojson_file)
+    params = ProcessingParams(
+        request_id=request_id,
+        variables=variables,
+        start_date=start_dt,
+        end_date=end_dt,
+        frequency=frequency,
+        resolution=resolution,
+        dataset_type=dataset_type,
+        pressure_levels=pressure_levels if dataset_type == "pressure" else None,
+        geojson_data=geojson_data,
+        convert_units=convert_units,
+        accumulation=accumulation,
+        use_cache=use_cache,
+        level=level,
+    )
+    return process_era5(params, save_raw)
 
 
 def era5ify_bbox(
@@ -770,6 +995,8 @@ def era5ify_bbox(
     verbosity: int = 0,
     save_raw: bool = False,
     convert_units: bool = True,
+    accumulation: str = "total",
+    use_cache: bool = True,
 ) -> pd.DataFrame:
     """Download ERA5 data for the grid cells in a bounding box.
 
@@ -789,7 +1016,12 @@ def era5ify_bbox(
         verbosity: 0 (quiet), 1 (info) or 2 (debug).
         save_raw: Also save the downloaded grid as a CSV file.
         convert_units: Return Celsius and mm in place of Kelvin and metres.
+        accumulation: For accumulated variables (precipitation, evaporation,
+            radiation) at daily or coarser frequency: 'total' (sum over each
+            period) or 'daily_mean' (mean daily amount, for example mm/day).
+        use_cache: Reuse the downloaded grid for an identical request.
     """
+    check_accumulation(accumulation)
     start_dt = parse_date(start_date)
     end_dt = parse_date(end_date)
     set_verbosity(verbosity)
@@ -798,28 +1030,24 @@ def era5ify_bbox(
     if north <= south or east <= west:
         raise ValueError("Invalid bounding box coordinates")
 
-    geojson_data = create_geojson_from_bbox(west, south, east, north)
-    temp_geojson_file = create_temp_geojson(geojson_data, request_id)
-
-    try:
-        params = ProcessingParams(
-            request_id=request_id,
-            variables=variables,
-            start_date=start_dt,
-            end_date=end_dt,
-            frequency=frequency,
-            resolution=resolution,
-            dataset_type=dataset_type,
-            pressure_levels=pressure_levels if dataset_type == "pressure" else None,
-            north=north,
-            south=south,
-            east=east,
-            west=west,
-            convert_units=convert_units,
-        )
-        return process_era5(params, save_raw)
-    finally:
-        cleanup_temp_files(request_id, temp_geojson_file)
+    params = ProcessingParams(
+        request_id=request_id,
+        variables=variables,
+        start_date=start_dt,
+        end_date=end_dt,
+        frequency=frequency,
+        resolution=resolution,
+        dataset_type=dataset_type,
+        pressure_levels=pressure_levels if dataset_type == "pressure" else None,
+        north=north,
+        south=south,
+        east=east,
+        west=west,
+        convert_units=convert_units,
+        accumulation=accumulation,
+        use_cache=use_cache,
+    )
+    return process_era5(params, save_raw)
 
 
 def era5ify_point(
@@ -835,12 +1063,14 @@ def era5ify_point(
     verbosity: int = 0,
     save_raw: bool = False,
     convert_units: bool = True,
+    accumulation: str = "total",
+    use_cache: bool = True,
     use_timeseries_api: Optional[bool] = None,
 ) -> pd.DataFrame:
     """Download ERA5 data for the grid cell nearest to a point.
 
-    The function downloads a 1 degree box at 0.25 degrees around the point
-    and keeps the cell nearest to it, as the R package does.
+    The function downloads the 2 x 2 cells of the 0.25 degree grid around the
+    point and keeps the cell nearest to it, as the R package does.
 
     Args:
         request_id: Unique identifier for the request.
@@ -855,31 +1085,49 @@ def era5ify_point(
         verbosity: 0 (quiet), 1 (info) or 2 (debug).
         save_raw: Also save the downloaded grid as a CSV file.
         convert_units: Return Celsius and mm in place of Kelvin and metres.
+        accumulation: For accumulated variables (precipitation, evaporation,
+            radiation) at daily or coarser frequency: 'total' (sum over each
+            period) or 'daily_mean' (mean daily amount, for example mm/day).
+        use_cache: Reuse the downloaded grid for an identical request.
         use_timeseries_api: Use the CDS time-series endpoint, which returns
-            the point series directly and is much faster for long hourly
-            requests. The default (None) uses it for hourly single-level
-            requests, the only ones it supports, and falls back to the
-            gridded download if it fails. As in the R package.
+            the hourly point series directly and is much faster than a gridded
+            download; daily and weekly data aggregate it. The default (None)
+            uses it for hourly, daily and weekly single-level requests and
+            falls back to the gridded download if it fails. As in the R package.
     """
+    check_accumulation(accumulation)
     if not -90 <= lat <= 90:
         raise ValueError(f"Invalid latitude: {lat}. Must be between -90 and 90")
     if not -180 <= lon <= 180:
         raise ValueError(f"Invalid longitude: {lon}. Must be between -180 and 180")
 
-    supported = dataset_type.lower() == "single" and frequency == "hourly"
+    supported = dataset_type.lower() == "single" and frequency in (
+        "hourly",
+        "daily",
+        "weekly",
+    )
     if use_timeseries_api and not supported:
         raise ValueError(
-            "use_timeseries_api needs dataset_type='single' and frequency='hourly'"
+            "use_timeseries_api needs dataset_type='single' and an hourly, daily "
+            "or weekly frequency"
         )
     if use_timeseries_api is None:
         use_timeseries_api = supported
     if use_timeseries_api:
         set_verbosity(verbosity)
-        ensure_cdsapi_config()
+        start, end = parse_date(start_date), parse_date(end_date)
+        shift = _needs_shift("hourly", frequency, variables)
         try:
-            wide = download_era5_timeseries(
-                variables, parse_date(start_date), parse_date(end_date), lat, lon
+            series = _era5_point_series(
+                variables,
+                start,
+                end + dt.timedelta(days=int(shift)),
+                lat,
+                lon,
+                use_cache,
             )
+        except CDSAuthError:
+            raise
         except Exception as e:  # any endpoint failure: use the gridded path
             if _is_auth_error(str(e)):
                 raise CDSAuthError(f"CDS refused the credentials: {e}") from e
@@ -887,20 +1135,30 @@ def era5ify_point(
                 f"The CDS time-series endpoint failed ({e}); using the gridded download"
             )
         else:
-            return to_long_grid(wide, "hourly", convert_units)
+            keys = ["valid_time", "latitude", "longitude"]
+            wide = (
+                series.rename(columns={"datetime": "valid_time"})
+                .pivot(index=keys, columns="variable", values="value")
+                .reset_index()
+            )
+            wide.columns.name = None
+            wide = _to_period_start(wide, start, end, shift)
+            return to_long_grid(
+                wide, frequency, convert_units, accumulation, dropna=True
+            )
 
-    # CDS aligns the output grid to the corner of the box, so snap the box to
-    # the 0.25 degree grid: the nearest cell is then a true ERA5 grid point.
-    buffer = 0.5
+    # the 2 x 2 cells of the 0.25 degree grid around the point, as in R
+    south = min(math.floor(lat * 4) / 4, 89.75)
+    west = min(math.floor(lon * 4) / 4, 179.75)
     data = era5ify_bbox(
         request_id=request_id,
         variables=variables,
         start_date=start_date,
         end_date=end_date,
-        north=min(math.ceil((lat + buffer) * 4) / 4, 90),
-        south=max(math.floor((lat - buffer) * 4) / 4, -90),
-        east=min(math.ceil((lon + buffer) * 4) / 4, 180),
-        west=max(math.floor((lon - buffer) * 4) / 4, -180),
+        north=south + 0.25,
+        south=south,
+        east=west + 0.25,
+        west=west,
         dataset_type=dataset_type,
         pressure_levels=pressure_levels,
         frequency=frequency,
@@ -908,9 +1166,17 @@ def era5ify_point(
         verbosity=verbosity,
         save_raw=save_raw,
         convert_units=convert_units,
+        accumulation=accumulation,
+        use_cache=use_cache,
     )
-    dist = (data["latitude"] - lat) ** 2 + (data["longitude"] - lon) ** 2
-    return pd.DataFrame(data[dist == dist.min()].reset_index(drop=True))
+    # a tie goes to the lowest latitude, then longitude, as in R
+    cells = data[["latitude", "longitude"]].drop_duplicates()
+    cells = cells.sort_values(["latitude", "longitude"], ignore_index=True)
+    best = ((cells["latitude"] - lat) ** 2 + (cells["longitude"] - lon) ** 2).idxmin()
+    nearest = (data["latitude"] == cells.at[best, "latitude"]) & (
+        data["longitude"] == cells.at[best, "longitude"]
+    )
+    return pd.DataFrame(data[nearest].reset_index(drop=True))
 
 
 for _fn in (era5ify_geojson, era5ify_bbox, era5ify_point):
@@ -935,20 +1201,3 @@ def parse_date(date_str: str) -> dt.datetime:
         raise ValueError(
             f"Invalid date format: {date_str}. Expected 'YYYY-M-D' or 'YYYY-MM-DD'"
         )
-
-
-def cleanup_temp_files(request_id: str, temp_geojson_file: str) -> None:
-    """Remove this request's temporary files; match whole names, not the ID alone."""
-    if os.path.exists(temp_geojson_file):
-        os.remove(temp_geojson_file)
-
-    own = re.compile(rf"{re.escape(request_id)}(_chunk\d+)?(\.zip|\.nc)?")
-    temp_dir = tempfile.gettempdir()
-    for name in os.listdir(temp_dir):
-        if not own.fullmatch(name):
-            continue
-        path = os.path.join(temp_dir, name)
-        if os.path.isdir(path) and not os.path.islink(path):
-            shutil.rmtree(path, ignore_errors=True)
-        elif os.path.isfile(path):
-            os.remove(path)

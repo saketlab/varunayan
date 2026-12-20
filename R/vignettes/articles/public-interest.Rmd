@@ -25,9 +25,9 @@ knitr::opts_chunk$set(
 )
 ```
 
-This article compares ERA5 climate data with Google Trends search interest from 2004 to 2024. It has three examples: umbrella searches and rainfall in India, sunscreen searches and temperature in California, and dengue and malaria searches and rainfall in India. The Google Trends series are monthly CSV files from [Google Trends](https://trends.google.com/). Sales data for a product can replace them.
+We line up ERA5 climate data with monthly Google Trends search interest from 2004 to 2024 in three cases: umbrella searches and rainfall in India, sunscreen searches and temperature in California, and dengue and malaria searches and rainfall in India. The search series are CSV files exported from [Google Trends](https://trends.google.com/); sales data for a product would work the same way.
 
-The ERA5 downloads need a CDS API key (see the quickstart). This article uses a cached copy of the ERA5 monthly means.
+The ERA5 downloads need a CDS API key (see the quickstart); the plots use cached ERA5 monthly means.
 
 ```{r setup}
 library(varunayan)
@@ -91,7 +91,7 @@ Calculate the cross-correlation. Rainfall is `x` and search interest is `y`. A p
 plot_ccf(cross_correlation(umbrella_rain$rainfall_mm, umbrella_rain$umbrella))
 ```
 
-Both series have one peak in each year. The largest correlation is at lag +1 (r = 0.45), and r = 0.43 at lag 0. A positive lag means that search interest changes first. Umbrella searches increase approximately one month before the rainfall peak, because people prepare for the monsoon before it arrives.
+Both series peak once a year. The correlation is highest at lag +1 (r = 0.45; r = 0.43 at lag 0), and a positive lag means search interest moves first: umbrella searches rise about a month before the rainfall peak, probably as people prepare for the monsoon.
 
 ## Sunscreen searches and temperature in California
 
@@ -131,7 +131,7 @@ Temperature is `x` and search interest is `y`.
 plot_ccf(cross_correlation(sunscreen_temp$t2m_c, sunscreen_temp$sunscreen))
 ```
 
-The largest correlation is at lag +1 (r = 0.48). Sunscreen searches increase approximately one month before the temperature peak. Search interest also increases over the 20 years, but the temperature does not show the same increase.
+The correlation is highest at lag +1 (r = 0.48): sunscreen searches rise about a month before the temperature peak. Search interest also grows over the 20 years, while temperature does not.
 
 ## Dengue and malaria searches and rainfall in India
 
@@ -170,8 +170,4 @@ plot_ccf(cross_correlation(disease_rain$rainfall_mm, disease_rain$`malaria sympt
 )
 ```
 
-For dengue, the largest correlation is at lag -2 and at lag +10 (r = 0.65 for both). The cycle repeats every 12 months, so the two lags show the same relation. Rainfall comes approximately two months before the peak in dengue searches. For malaria, the largest correlation is at lag -1 (r = 0.51). Rainfall comes approximately one month before the peak in malaria searches. This agrees with the time that mosquitoes need to breed after the rain.
-
-## Other regions and variables
-
-The same steps work for other regions, variables and search terms or sales data.
+For dengue the correlation peaks at lag -2 and at lag +10 (r = 0.65 for both). The cycle repeats every 12 months, so both lags describe one relation: rainfall leads dengue searches by about two months. For malaria the peak is at lag -1 (r = 0.51), so rainfall leads by about a month. Both gaps fit the time mosquitoes need to breed after rain.

@@ -12,7 +12,8 @@ ndbi(swir, nir)
 \item{nir}{Near-infrared reflectance.}
 }
 \value{
-NDBI in the range -1 to 1, the same shape as the inputs.
+NDBI in the range -1 to 1, the same shape as the inputs. Zero
+denominators return \code{NaN} (\code{NA} for \code{SpatRaster}).
 }
 \description{
 \code{NDBI = (SWIR - NIR) / (SWIR + NIR)} from surface reflectance, using the
@@ -31,5 +32,5 @@ International Journal of Remote Sensing, 24(3), 583-594.
 \doi{10.1080/01431160304987}
 }
 \seealso{
-\code{\link[=ndvi]{ndvi()}}
+\code{\link[=ndvi]{ndvi()}}, \code{\link[=evi]{evi()}}
 }

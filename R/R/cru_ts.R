@@ -116,55 +116,19 @@ list_cru_ts_variables <- function(...) {
 #' @noRd
 .download_cru_ts_decade <- function(variable, decade_start, decade_end,
                                     output_dir, use_cache) {
-  cache_key <- .source_cache_key(list(
-    source = "cru_ts", version = .CRU_TS_VERSION,
-    variable = variable, decade_start = decade_start, decade_end = decade_end
-  ))
-
-  if (use_cache) {
-    cached <- check_cache(cache_key)
-    if (!is.null(cached)) {
-      message(sprintf("The function loads CRU TS %s %d-%d from the cache.", variable, decade_start, decade_end))
-      return(readRDS(cached))
-    }
-  }
-
   url <- .cru_ts_url(variable, decade_start, decade_end)
-  gz_file <- file.path(output_dir, basename(url))
-  nc_file <- sub("\\.gz$", "", gz_file)
-
-  message(sprintf("The function downloads CRU TS %s %d-%d...", variable, decade_start, decade_end))
-
-  response <- tryCatch(
-    httr::GET(url, httr::timeout(600), httr::write_disk(gz_file, overwrite = TRUE)),
-    error = function(e) stop("Download failed: ", e$message)
-  )
-
-  if (httr::status_code(response) != 200) {
-    stop(sprintf(
-      "HTTP %d for CRU TS %s %d-%d.", httr::status_code(response),
-      variable, decade_start, decade_end
+  dir <- if (use_cache) .source_cache_dir("cru_ts") else output_dir
+  nc_file <- file.path(dir, sub("\\.gz$", "", basename(url)))
+  if (use_cache && file.exists(nc_file)) {
+    message(sprintf("The function loads CRU TS %s %d-%d from the cache.", variable, decade_start, decade_end))
+  } else {
+    message(sprintf("The function downloads CRU TS %s %d-%d...", variable, decade_start, decade_end))
+    nc_file <- .download_gz_nc(url, dir, sprintf(
+      "HTTP %%d for CRU TS %s %d-%d.", variable, decade_start, decade_end
     ))
   }
-
-  message("The function decompresses the file...")
-  .decompress_gz(gz_file, nc_file)
-  unlink(gz_file)
-  on.exit(unlink(nc_file), add = TRUE)
-
-  data <- .read_cru_ts_nc(nc_file, variable)
-
-  if (use_cache) {
-    rds_file <- tempfile(fileext = ".rds")
-    saveRDS(data, rds_file)
-    tryCatch(
-      save_to_cache(rds_file, cache_key),
-      error = function(e) warning("Cannot save the CRU TS data to the cache: ", e$message, call. = FALSE)
-    )
-    unlink(rds_file)
-  }
-
-  data
+  if (!use_cache) on.exit(unlink(nc_file), add = TRUE)
+  .read_cru_ts_nc(nc_file, variable)
 }
 
 #' Read a CRU TS NetCDF file into a data.frame
@@ -208,8 +172,8 @@ list_cru_ts_variables <- function(...) {
   grid$value <- vals[cbind(grid$lon_idx, grid$lat_idx, grid$time_idx)]
   grid$longitude <- lon[grid$lon_idx]
   grid$latitude <- lat[grid$lat_idx]
-  grid$year <- as.integer(format(dates[grid$time_idx], "%Y"))
-  grid$month <- as.integer(format(dates[grid$time_idx], "%m"))
+  grid$year <- as.integer(format(dates, "%Y"))[grid$time_idx]
+  grid$month <- as.integer(format(dates, "%m"))[grid$time_idx]
   grid$variable <- variable
 
   result <- grid[, c("year", "month", "latitude", "longitude", "value", "variable")]
@@ -321,10 +285,7 @@ cru_ts_bbox <- function(variable, start_year, end_year,
 
   data <- .fetch_cru_ts(variable, start_year, end_year, use_cache, output_dir)
 
-  data <- data[
-    data$latitude >= south & data$latitude <= north &
-      data$longitude >= west & data$longitude <= east,
-  ]
+  data <- .filter_bbox(data, north, south, east, west)
   rownames(data) <- NULL
 
   message(sprintf("%d data points remain after the filter.", nrow(data)))
@@ -369,13 +330,10 @@ cru_ts_geojson <- function(variable, start_year, end_year, geojson_file,
   # Apply a coarse bbox filter first
   region_sf <- sf::st_read(geojson_file, quiet = TRUE)
   bbox <- sf::st_bbox(region_sf)
-  data <- data[
-    data$latitude >= bbox[["ymin"]] & data$latitude <= bbox[["ymax"]] &
-      data$longitude >= bbox[["xmin"]] & data$longitude <= bbox[["xmax"]],
-  ]
+  data <- .filter_bbox(data, bbox[["ymax"]], bbox[["ymin"]], bbox[["xmax"]], bbox[["xmin"]])
 
   if (nrow(data) > 0) {
-    data <- filter_dataframe_by_geojson(data, geojson_file)
+    data <- filter_dataframe_by_geojson(data, region_sf)
   }
 
   rownames(data) <- NULL

@@ -17,7 +17,7 @@ A data.frame with columns: \code{variable}, \code{description}, \code{raw_unit},
 \code{unit}, and \code{era5_equivalent}.
 }
 \description{
-Returns all 9 daily surface climate variables available in the NASA
+Returns the daily surface climate variables in the NASA
 NEX-GDDP-CMIP6 archive together with native units, converted units, and
 ERA5 equivalents.
 }

@@ -1,18 +1,19 @@
-# Tests for NASA NEX-GDDP-CMIP6 projections (offline / synthetic NetCDF)
-
 make_synthetic_nexgddp_nc <- function(path,
                                       variable = "tas",
                                       year = 2050L,
                                       n_days = 365L,
                                       base_val = 303.15,
                                       lats = c(18.125, 18.375, 18.625, 18.875, 19.125, 19.375),
-                                      lons = c(72.125, 72.375, 72.625, 72.875, 73.125)) {
+                                      lons = c(72.125, 72.375, 72.625, 72.875, 73.125),
+                                      calendar = "noleap",
+                                      days = seq_len(n_days)) {
+  n_days <- length(days)
   lon_dim <- ncdf4::ncdim_def("lon", "degrees_east", lons)
   lat_dim <- ncdf4::ncdim_def("lat", "degrees_north", lats)
   time_dim <- ncdf4::ncdim_def(
     "time", sprintf("days since %04d-01-01 00:00:00", year),
-    seq_len(n_days) - 0.5,
-    unlim = FALSE
+    days - 0.5,
+    unlim = FALSE, calendar = calendar
   )
   v_def <- ncdf4::ncvar_def(variable, "", list(lon_dim, lat_dim, time_dim), missval = 1e20, prec = "float")
   nc <- ncdf4::nc_create(path, v_def)
@@ -88,6 +89,29 @@ test_that("NEX-GDDP calendar decoding supports 360-day, 365-day, and 366-day yea
   expect_true("2020-02-29" %in% cal366$date)
 })
 
+test_that("NEX-GDDP dates come from the time axis when days are missing", {
+  read_dates <- function(reader, calendar, days) {
+    f <- withr::local_tempfile(fileext = ".nc")
+    make_synthetic_nexgddp_nc(f, "tas", 2050L, calendar = calendar, days = days)
+    unique(reader(f)$date)
+  }
+  local <- function(f) {
+    .nexgddp_read_local_nc(f, "tas", "M", "ssp245", 2050L, 2:3, 19, 18.3, 73, 72.3)
+  }
+  gap <- read_dates(local, "noleap", setdiff(1:365, 32:41))
+  expect_equal(gap[1], "2050-02-11")
+  expect_equal(utils::tail(gap, 1), "2050-03-31")
+  gap360 <- read_dates(local, "360_day", setdiff(1:360, 31:40))
+  expect_equal(range(gap360), c("2050-02-11", "2050-03-30"))
+
+  # terra's dates: in order when the calendar is readable, garbled for 360 days
+  jan <- as.Date("2050-01-01") + setdiff(0:364, 31:40)
+  expect_equal(.nexgddp_terra_dates(jan, 2050L)$date, format(jan))
+  garbled <- as.Date("2050-01-01") + c(0:59, 58:357)
+  expect_equal(.nexgddp_terra_dates(garbled, 2050L)$date[60], "2050-02-30")
+  expect_error(.nexgddp_terra_dates(garbled[-1], 2050L), "without a time axis")
+})
+
 test_that("Local NetCDF extraction converts units, handles 360-day and prime-meridian crossing", {
   tmp_tas <- tempfile(fileext = ".nc")
   on.exit(unlink(tmp_tas), add = TRUE)
@@ -106,13 +130,14 @@ test_that("Local NetCDF extraction converts units, handles 360-day and prime-mer
   expect_false(any(df_c$latitude == 18.125 & df_c$longitude == 72.125))
   expect_equal(df_k$value - df_c$value, rep(273.15, nrow(df_c)), tolerance = 1e-4)
 
-  # Prime-meridian crossing
   tmp_lon <- tempfile(fileext = ".nc")
   on.exit(unlink(tmp_lon), add = TRUE)
   make_synthetic_nexgddp_nc(
-    tmp_lon, "pr", 2050L, 360L, base_val = 0.0001,
+    tmp_lon, "pr", 2050L, 360L,
+    base_val = 0.0001,
     lats = c(51.125, 51.375),
-    lons = c(0.125, 0.375, 1.125, 358.875, 359.625, 359.875)
+    lons = c(0.125, 0.375, 1.125, 358.875, 359.625, 359.875),
+    calendar = "360_day"
   )
   df_pm <- .nexgddp_read_local_nc(
     tmp_lon, "pr", "UKESM1-0-LL", "ssp245", 2050L, 2L,
@@ -238,7 +263,6 @@ test_that("nexgddp_heat_stress computes heat stress indices from daily tas + hur
   expect_true(all(hs_sol$utci > hs_nosol$utci))
   expect_true(all(hs_nosol$wet_bulb < hs_nosol$temp_c))
 
-  # Reject Kelvin values and missing hurs
   bad_k <- data.frame(
     date = c("2050-05-01", "2050-05-01"),
     latitude = c(19.125, 19.125),
@@ -249,4 +273,24 @@ test_that("nexgddp_heat_stress computes heat stress indices from daily tas + hur
   )
   expect_error(nexgddp_heat_stress(data = bad_k), "Kelvin")
   expect_error(nexgddp_heat_stress(data = bad_k[1, , drop = FALSE]), "tas.*hurs")
+})
+
+test_that(".nexgddp_aggregate_frequency sums pr only for accumulation = 'total'", {
+  days <- seq(as.Date("2050-01-01"), as.Date("2050-01-31"), by = "day")
+  df <- do.call(rbind, lapply(c("pr", "tas"), function(v) {
+    data.frame(
+      date = format(days), year = 2050L, month = 1L,
+      day = as.integer(format(days, "%d")), latitude = 18.125, longitude = 72.125,
+      model = "ACCESS-CM2", scenario = "ssp245", variable = v,
+      value = if (v == "pr") 2 else 30, stringsAsFactors = FALSE
+    )
+  }))
+  by_var <- function(out) stats::setNames(out$value, out$variable)
+  expect_equal(by_var(.nexgddp_aggregate_frequency(df, "monthly")), c(pr = 62, tas = 30))
+  expect_equal(
+    by_var(.nexgddp_aggregate_frequency(df, "monthly", "daily_mean")),
+    c(pr = 2, tas = 30)
+  )
+  # unconverted pr is a rate, so never summed
+  expect_equal(by_var(.nexgddp_aggregate_frequency(df, "yearly", convert_units = FALSE))[["pr"]], 2)
 })

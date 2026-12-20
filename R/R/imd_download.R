@@ -57,7 +57,8 @@ download_imd_rainfall <- function(start_year, end_year, resolution = 0.25, outpu
   if (!resolution %in% c(0.25, 1.0)) stop("Resolution must be 0.25 or 1.0 degrees")
 
 
-  endpoint <- .imd_endpoint(paste0("rainfall_", format(resolution, nsmall = 1)))
+  dataset <- paste0("rainfall_", format(resolution, nsmall = 1))
+  endpoint <- .imd_endpoint(dataset)
 
   message(sprintf(fmt = "IMD rainfall data download started (resolution: %s\u00B0)", resolution))
   message(sprintf(fmt = "Years: %s to %s", start_year, end_year))
@@ -72,14 +73,7 @@ download_imd_rainfall <- function(start_year, end_year, resolution = 0.25, outpu
   if (use_cache) {
     message("Check of the cache for available data...")
     for (year in years) {
-      cache_key <- generate_cache_key(
-        source = "imd",
-        start_date = paste0(year, "-01-01"),
-        end_date = paste0(year, "-12-31"),
-        resolution = resolution,
-        var_type = "rainfall"
-      )
-      cached_file <- check_cache(cache_key)
+      cached_file <- .imd_cached(dataset, year)
       if (!is.null(cached_file)) {
         cached_years <- c(cached_years, year)
       } else {
@@ -136,19 +130,10 @@ download_imd_rainfall <- function(start_year, end_year, resolution = 0.25, outpu
 
 
     if (use_cache) {
-      cache_key <- generate_cache_key(
-        source = "imd",
-        start_date = paste0(year, "-01-01"),
-        end_date = paste0(year, "-12-31"),
-        resolution = resolution,
-        var_type = "rainfall"
-      )
-
-      cached_file <- check_cache(cache_key)
+      cached_file <- .imd_cached(dataset, year)
       if (!is.null(cached_file)) {
         message(sprintf(fmt = "Use of cached data for %s: %s", year, basename(path = cached_file)))
-        file.copy(cached_file, output_file, overwrite = TRUE)
-        return(output_file)
+        return(cached_file)
       }
     }
 
@@ -164,7 +149,7 @@ download_imd_rainfall <- function(start_year, end_year, resolution = 0.25, outpu
         if (use_cache) {
           tryCatch(
             {
-              save_to_cache(result, cache_key)
+              .imd_store(result, dataset, year)
             },
             error = function(e) {
               warning(sprintf(fmt = "Cannot save to the cache: %s", e$message), call. = FALSE)
@@ -213,7 +198,8 @@ download_imd_temperature <- function(start_year, end_year, var_type = "tmax", ou
   if (!var_type %in% c("tmax", "tmin")) stop("var_type must be 'tmax' or 'tmin'")
 
 
-  endpoint <- .imd_endpoint(paste0(var_type, "_1.0"))
+  dataset <- paste0(var_type, "_1.0")
+  endpoint <- .imd_endpoint(dataset)
 
   message(sprintf(fmt = "IMD %s data download started (resolution: 1.0\u00B0)", var_type))
   message(sprintf(fmt = "Years: %s to %s", start_year, end_year))
@@ -228,14 +214,7 @@ download_imd_temperature <- function(start_year, end_year, var_type = "tmax", ou
   if (use_cache) {
     message("Check of the cache for available data...")
     for (year in years) {
-      cache_key <- generate_cache_key(
-        source = "imd",
-        start_date = paste0(year, "-01-01"),
-        end_date = paste0(year, "-12-31"),
-        resolution = 1.0,
-        var_type = var_type
-      )
-      cached_file <- check_cache(cache_key)
+      cached_file <- .imd_cached(dataset, year)
       if (!is.null(cached_file)) {
         cached_years <- c(cached_years, year)
       } else {
@@ -292,19 +271,10 @@ download_imd_temperature <- function(start_year, end_year, var_type = "tmax", ou
 
 
     if (use_cache) {
-      cache_key <- generate_cache_key(
-        source = "imd",
-        start_date = paste0(year, "-01-01"),
-        end_date = paste0(year, "-12-31"),
-        resolution = 1.0,
-        var_type = var_type
-      )
-
-      cached_file <- check_cache(cache_key)
+      cached_file <- .imd_cached(dataset, year)
       if (!is.null(cached_file)) {
         message(sprintf(fmt = "Use of cached data for %s: %s", year, basename(path = cached_file)))
-        file.copy(cached_file, output_file, overwrite = TRUE)
-        return(output_file)
+        return(cached_file)
       }
     }
 
@@ -320,7 +290,7 @@ download_imd_temperature <- function(start_year, end_year, var_type = "tmax", ou
         if (use_cache) {
           tryCatch(
             {
-              save_to_cache(result, cache_key)
+              .imd_store(result, dataset, year)
             },
             error = function(e) {
               warning(sprintf(fmt = "Cannot save to the cache: %s", e$message), call. = FALSE)
@@ -340,6 +310,23 @@ download_imd_temperature <- function(start_year, end_year, var_type = "tmax", ou
   files <- files[!is.na(files)]
   message(sprintf(fmt = "Downloaded %s files", length(x = files)))
   files
+}
+
+# raw server files named as in Python, so both packages share them
+.imd_cache_path <- function(dataset, year) {
+  ext <- if (get_imd_grid_specs(dataset)$format == "NetCDF") ".nc" else ".grd"
+  file.path(.source_cache_dir("imd"), sprintf("%s_%d%s", dataset, year, ext))
+}
+
+.imd_cached <- function(dataset, year) {
+  path <- .imd_cache_path(dataset, year)
+  if (file.exists(path) && file.size(path) > 0) path else NULL
+}
+
+.imd_store <- function(file, dataset, year) {
+  dest <- .imd_cache_path(dataset, year)
+  .atomic_write(dest, function(tmp) file.copy(file, tmp, overwrite = TRUE))
+  invisible(dest)
 }
 
 #' Check the connection to the IMD server

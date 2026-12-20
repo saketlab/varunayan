@@ -19,8 +19,13 @@ Available Notebooks
    search interest.
 7. :doc:`07_diurnal_cycle`: Compare the daily cycle of temperature, rain and
    humidity in Mumbai and Bengaluru with radial plots.
+8. :doc:`08_vegetation`: Compare MODIS NDVI and NDBI in Bengaluru and nearby
+   farmland, for points and a region.
+9. :doc:`09_climate_projections`: Compare Mumbai's rainfall and temperature in
+   2010-2014 and 2046-2050 from NEX-GDDP-CMIP6 and CMIP6, then export to
+   GeoParquet.
 
-The R package has the same seven tutorials, with the same function calls.
+The R package has the same nine tutorials, with the same function calls.
 
 Running the Notebooks
 ---------------------
@@ -31,7 +36,8 @@ Running the Notebooks
 
       pip install "varunayan[notebooks]" jupyter
 
-2. Set up the CDS API key (see :doc:`../installation`).
+2. Set up the CDS API key (see :doc:`../installation`). The MODIS notebook
+   needs no key.
 
 3. Start Jupyter in the notebooks directory:
 

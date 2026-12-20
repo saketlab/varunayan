@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import gzip
 import io
+import json
 from typing import Any, Dict, Optional, Sequence
 
 import pandas as pd
 import requests
 
+from ._geo_utils import atomic_open
+from .cache import source_cache_dir, source_cache_key
 from .heat_stress import relative_humidity_from_dewpoint
 
 METAR_BULK_URL = "https://aviationweather.gov/data/cache/metars.cache.csv.gz"
@@ -160,11 +164,36 @@ def get_open_meteo_weather(
     else:
         url = OPEN_METEO_ARCHIVE_URL
         params.update(hourly=fields, start_date=start_date, end_date=end_date)
+        return _parse_open_meteo(
+            _open_meteo_history(url, params, timeout), latitude, longitude
+        )
 
     payload = _request_json(url, params, timeout)
-    block = (
-        {key: [value] for key, value in payload["current"].items()}
-        if current
-        else payload["hourly"]
-    )
+    block = {key: [value] for key, value in payload["current"].items()}
     return _parse_open_meteo(block, latitude, longitude)
+
+
+def _open_meteo_history(url: str, params: Dict[str, Any], timeout: int) -> Any:
+    """Hourly archive block; cached, and shared with R, once it is a week old."""
+    key = source_cache_key(
+        {
+            "source": "open_meteo",
+            "latitude": params["latitude"],
+            "longitude": params["longitude"],
+            "start_date": params["start_date"],
+            "end_date": params["end_date"],
+            "fields": params["hourly"],
+        }
+    )
+    path = source_cache_dir("open_meteo") / f"{key}.json.gz"
+    if path.is_file():
+        try:
+            return json.loads(gzip.decompress(path.read_bytes()))
+        except (OSError, EOFError, ValueError):
+            pass
+    block = _request_json(url, params, timeout)["hourly"]
+    today = dt.datetime.now(dt.timezone.utc).date()
+    if dt.date.fromisoformat(params["end_date"]) < today - dt.timedelta(days=7):
+        with atomic_open(path) as fh:
+            fh.write(gzip.compress(json.dumps(block).encode("utf-8")))
+    return block

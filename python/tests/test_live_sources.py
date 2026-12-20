@@ -1,3 +1,4 @@
+import datetime as dt
 import gzip
 from unittest.mock import MagicMock, patch
 
@@ -53,3 +54,21 @@ def test_open_meteo_current_is_one_row(get):
 def test_open_meteo_needs_both_dates():
     with pytest.raises(ValueError, match="both"):
         get_open_meteo_weather(1, 2, start_date="2024-01-01")
+
+
+def test_open_meteo_history_is_cached_once_a_week_old():
+    payload = {
+        "hourly": {
+            "time": ["2020-01-01T00:00", "2020-01-01T01:00"],
+            "temperature_2m": [25.5, None],
+        }
+    }
+    with patch("varunayan.live_sources._request_json", return_value=payload) as get:
+        old = get_open_meteo_weather(19, 73, "2020-01-01", "2020-01-01")
+        again = get_open_meteo_weather(19, 73, "2020-01-01", "2020-01-01")
+        assert get.call_count == 1
+        today = dt.date.today().isoformat()
+        get_open_meteo_weather(19, 73, today, today)
+        get_open_meteo_weather(19, 73, today, today)
+        assert get.call_count == 3
+    assert again.equals(old)

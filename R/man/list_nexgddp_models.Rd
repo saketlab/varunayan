@@ -17,7 +17,7 @@ A data.frame with columns: \code{model}, \code{ensemble}, \code{grid_label},
 \code{file_model}, \code{scenarios}, and \code{missing_variables}.
 }
 \description{
-Returns all 35 global climate models in the AWS Open Data NASA
+Returns the global climate models in the AWS Open Data NASA
 NEX-GDDP-CMIP6 archive with ensemble member, grid label, available
 scenarios, and any missing variables.
 }

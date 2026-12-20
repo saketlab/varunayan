@@ -28,9 +28,7 @@ knitr::opts_chunk$set(
 )
 ```
 
-Air temperature alone does not give an accurate measure of heat stress. Humidity decreases the heat that the body loses by sweat. Wind and solar radiation also change the heat load. Thus, two days with the same temperature can have a different physiological risk.
-
-This article calculates the heat stress indices in `varunayan`, compares them, and gets them from ERA5 in one call.
+Air temperature alone is a poor measure of heat stress. Humid air slows the cooling the body gets from sweat, and wind and sunshine change the heat load, so two days with the same temperature can carry different risks.
 
 | Index | Inputs | Primary use |
 |-------|--------|-------------|
@@ -47,7 +45,7 @@ library(varunayan)
 
 ## Indices on a controlled grid
 
-The grid changes the air temperature at three fixed relative humidity levels. `dewpoint_from_relative_humidity()` gives the dewpoint for each pair. `calc_heat_indices()` then gives the wet bulb, heat index, WBGT and humidex in one data frame. UTCI uses a wind speed of 2 m/s. The UTCI polynomial is valid only up to a vapor pressure of 5 kPa (approximately 34 °C at 90 % RH). Above this limit, `utci()` extrapolates the polynomial, so the grid stops at 40 °C.
+The grid varies air temperature at three fixed relative humidities. `dewpoint_from_relative_humidity()` gives the dewpoint for each pair, and `calc_heat_indices()` returns wet bulb, heat index, WBGT and humidex in one data frame. UTCI uses a wind speed of 2 m/s. Its polynomial holds only up to a vapor pressure of 5 kPa (about 34 °C at 90 % RH); `utci()` extrapolates above that, so the grid stops at 40 °C.
 
 ```{r controlled_grid, fig.height = 5}
 grid <- expand.grid(temp_c = seq(20, 40, 0.5), rh = c(30, 60, 90))
@@ -63,9 +61,9 @@ plot_series(long, "temp_c", "value",
 )
 ```
 
-- The wet bulb temperature is always below the air temperature, because water evaporates.
-- The heat index and the humidex increase above the air temperature when the humidity increases.
-- At low RH, the heat index is below the air temperature. Dry heat feels less severe than the thermometer value.
+- Wet bulb temperature is below air temperature, because water evaporates from the bulb.
+- Heat index and humidex rise above air temperature as humidity rises.
+- At low RH the heat index falls below air temperature: dry heat feels cooler than the thermometer reads.
 - UTCI and WBGT put humidity (and, for UTCI, wind) into one effective temperature.
 
 ## Risk categories
@@ -86,7 +84,7 @@ cbind(sample,
 
 `GetERA5DailyHeatIndexData()` downloads temperature, dewpoint and wind for a region and returns all the indices and their categories. With `solar_load = TRUE`, it also downloads solar radiation and uses the mean radiant temperature in UTCI.
 
-This example uses India in May 2023 on a 0.5° grid. For each day, the R function uses the ERA5 values at 12:00 UTC (17:30 IST). You need a CDS API key (see the quickstart). This article uses a cached copy of the result.
+The example covers India in May 2023 on a 0.5° grid and needs a CDS API key (see the quickstart). The function returns daily means, but the cached result shown here comes from an earlier version that used the ERA5 values at 12:00 UTC (17:30 IST) on each day.
 
 ```{r download_era5, eval = FALSE}
 heat <- GetERA5DailyHeatIndexData(
@@ -116,7 +114,7 @@ plot_series(spatial_mean(daily, "value", by = c("date", "index")), "date", "valu
 table(heat$utci_stress)
 ```
 
-The mean temperature over India increases from 25 °C on 1 May to 33 °C on 12 May. It stays near 33 °C until 23 May. The heat index is approximately 2 °C above the air temperature. UTCI stays near the air temperature. The wet bulb temperature is between 20 °C and 23 °C. Most grid-cell days are in the "Strong heat stress" UTCI category, then "Very strong heat stress" and "Moderate heat stress".
+The mean temperature over India rises from 25 °C on 1 May to 33 °C on 12 May and stays near 33 °C until 23 May. The heat index runs about 2 °C above air temperature, UTCI stays close to air temperature, and wet bulb temperature stays between 20 °C and 23 °C. Most grid-cell days fall in the "Strong heat stress" UTCI category, followed by "Very strong heat stress" and "Moderate heat stress".
 
 ## Solar load
 
@@ -155,7 +153,7 @@ plot_map(district_heat, heat_cols,
 plot_map(district_heat, "rh", legend_title = "RH (%)", title = "Mean relative humidity, May 2023")
 ```
 
-The northwest has the highest air temperature and the lowest humidity. The coasts and the northeast have the highest humidity. Ladakh and the Himalaya are cold in all the indices.
+The northwest is hottest and driest; the coasts and the northeast are most humid. Ladakh and the Himalaya are cold on every index.
 
 ## Relationship between indices
 
@@ -166,7 +164,7 @@ plot_heatmap(cor(heat[c(heat_cols, "rh", "wind_speed")]),
 )
 ```
 
-Over all of India, the indices have a strong correlation with each other (r = 0.9 or more). The cause is that the data contains the cold Himalaya and the hot plains. The correlation is not perfect, because each index measures a different part of heat stress. Relative humidity has a negative correlation with the air temperature, because the hottest regions are the driest in May.
+Across India the indices correlate at r = 0.9 or more, mostly because the data span the cold Himalaya and the hot plains. Relative humidity correlates negatively with air temperature, because in May the hottest regions are the driest.
 
 ## References
 

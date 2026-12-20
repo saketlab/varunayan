@@ -21,6 +21,7 @@ era5ify_point(
   output_dir = tempdir(),
   use_cache = TRUE,
   convert_units = TRUE,
+  accumulation = "total",
   verbose = FALSE,
   use_timeseries_api = NA
 )
@@ -56,14 +57,18 @@ era5ify_point(
 When TRUE, the function returns temperature variables in Celsius (converted from Kelvin).
 It returns precipitation variables in mm (converted from meters).}
 
+\item{accumulation}{For accumulated variables (precipitation, evaporation,
+radiation) at daily or coarser frequency: \code{"total"} (default, the sum over
+each period) or \code{"daily_mean"} (the mean daily amount, for example mm/day).}
+
 \item{verbose}{If TRUE, print detailed progress messages.}
 
 \item{use_timeseries_api}{If TRUE, use the CDS time-series endpoint. This
-endpoint gives the data for a point directly. It is much faster than a
-subset of a gridded download. The default is NA: use the endpoint only for
-hourly single-level requests, because the endpoint supports only these
-requests. Set FALSE to always use the gridded download. If the endpoint is
-not available, the function automatically uses the gridded download.}
+endpoint gives hourly single-level data for a point directly, which is much
+faster than a subset of a gridded download; daily and weekly data aggregate
+it. The default is NA: use the endpoint for hourly, daily and weekly
+single-level requests. Set FALSE to always use the gridded download. If the
+endpoint is not available, the function uses the gridded download.}
 }
 \value{
 data.frame with processed climate data. When \code{convert_units = TRUE}:
@@ -72,6 +77,9 @@ data.frame with processed climate data. When \code{convert_units = TRUE}:
 \item Precipitation variables (e.g., total_precipitation): mm
 \item Other variables: original ERA5 units
 }
+A day runs from 01:00 to 00:00 UTC of the next day for totals, maxima and
+minima, and from 00:00 to 23:00 for other variables, as in ECMWF's daily
+statistics.
 }
 \description{
 Download and process ERA5 data for a point location

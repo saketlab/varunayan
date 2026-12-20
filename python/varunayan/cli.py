@@ -10,7 +10,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from . import live_cli, live_weather
-from .config import CDSSetupError
+from .config import CDSAuthError
 from .core import era5ify_bbox, era5ify_geojson, era5ify_point
 from .util.logging_utils import get_logger
 
@@ -53,7 +53,7 @@ def parse_flexible_date(date_string: str) -> dt.datetime:
 def main() -> None:
     try:
         _main()
-    except CDSSetupError as err:
+    except CDSAuthError as err:
         Console(stderr=True).print(str(err), style="red", markup=False, highlight=False)
         raise SystemExit(1) from None
 
