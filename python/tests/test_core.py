@@ -970,6 +970,7 @@ def test_era5ify_point_nearest_cell(mock_bbox: MagicMock):
         end_date="2020-01-02",
         lat=37.8,
         lon=-122.1,
+        use_timeseries_api=False,
     )
 
     kwargs = mock_bbox.call_args.kwargs
@@ -1021,6 +1022,7 @@ def test_era5ify_point_edge_cases(mock_bbox: MagicMock):
         end_date="2020-01-02",
         lat=89.9,
         lon=0,
+        use_timeseries_api=False,
     )
     assert mock_bbox.call_args.kwargs["north"] == 90
     assert (result["latitude"] == 90.0).all()
@@ -1033,6 +1035,7 @@ def test_era5ify_point_edge_cases(mock_bbox: MagicMock):
         end_date="2020-01-02",
         lat=0,
         lon=179.9,
+        use_timeseries_api=False,
     )
     assert mock_bbox.call_args.kwargs["east"] == 180
 

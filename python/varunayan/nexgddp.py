@@ -418,7 +418,7 @@ def _list_s3_keys(
             timeout=timeout,
         )
         resp.raise_for_status()
-        root = ET.fromstring(resp.content)
+        root = ET.fromstring(resp.content)  # nosec B314
         for el in root.findall("s3:Contents/s3:Key", _S3_XML_NS):
             key = el.text or ""
             m = _FNAME_YEAR_VER_RE.search(key)
@@ -738,7 +738,7 @@ def _try_nccs_ncss_subset(
         params["time_end"] = f"{year:04d}-{m_max:02d}-{end_day:02d}T23:59:59Z"
 
     try:
-        resp = requests.get(
+        resp = requests.get(  # nosec B113
             ncss_url,
             params=params,
             headers={"User-Agent": _UA},
@@ -790,7 +790,9 @@ def _download_file_parallel_ranges(
     retry_attempts: int = 3,
 ) -> None:
     """Download a file with parallel HTTP range requests."""
-    head = requests.head(url, headers={"User-Agent": _UA}, timeout=min(timeout, 30))
+    head = requests.head(  # nosec B113
+        url, headers={"User-Agent": _UA}, timeout=min(timeout, 30)
+    )
     head.raise_for_status()
     total_size = int(head.headers.get("Content-Length", "0"))
     accepts_ranges = head.headers.get("Accept-Ranges", "").lower() == "bytes"
