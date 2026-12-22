@@ -7,10 +7,16 @@ how daily and monthly totals are computed. No exported function was removed.
 ## Test environments
 
 * local macOS (aarch64-apple-darwin23), R 4.6.2, `R CMD check --as-cran`
+* win-builder, R-devel (2026-12-21 r91136 ucrt)
+* GitHub Actions: Linux and Windows (devel, release, oldrel-1), macOS
+  (release, oldrel-1)
 
 ## R CMD check results
 
-0 errors | 0 warnings | 0 notes
+0 errors | 0 warnings | 1 note
+
+* Possibly misspelled words in DESCRIPTION: Didan, Eyring. These are the
+  surnames of cited authors and are spelled correctly.
 
 ## Reverse dependencies
 
