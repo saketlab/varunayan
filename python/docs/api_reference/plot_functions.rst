@@ -17,3 +17,7 @@ functions (ggplot2) with the same arguments.
 .. autofunction:: varunayan.plot_bars
 
 .. autofunction:: varunayan.plot_heatmap
+
+.. autofunction:: varunayan.plot_radial
+
+.. autofunction:: varunayan.plot_radial_hourly
