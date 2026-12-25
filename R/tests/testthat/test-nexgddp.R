@@ -326,11 +326,14 @@ test_that("NEX-GDDP NCCS helpers handle regional check, calendars, URL, and lon 
 })
 
 test_that("NEX-GDDP NCCS sends explicit time bounds and retries HTTP 400 dayOfMonth", {
-  on.exit({
-    if (exists("ncss_down", envir = .nexgddp_s3_env, inherits = FALSE)) {
-      rm("ncss_down", envir = .nexgddp_s3_env)
-    }
-  }, add = TRUE)
+  on.exit(
+    {
+      if (exists("ncss_down", envir = .nexgddp_s3_env, inherits = FALSE)) {
+        rm("ncss_down", envir = .nexgddp_s3_env)
+      }
+    },
+    add = TRUE
+  )
 
   tmp_src <- tempfile(fileext = ".nc")
   on.exit(unlink(tmp_src), add = TRUE)
@@ -375,11 +378,14 @@ test_that("NEX-GDDP NCCS sends explicit time bounds and retries HTTP 400 dayOfMo
 })
 
 test_that("NEX-GDDP NCCS sets ncss_down on repeated timeout and returns NULL", {
-  on.exit({
-    if (exists("ncss_down", envir = .nexgddp_s3_env, inherits = FALSE)) {
-      rm("ncss_down", envir = .nexgddp_s3_env)
-    }
-  }, add = TRUE)
+  on.exit(
+    {
+      if (exists("ncss_down", envir = .nexgddp_s3_env, inherits = FALSE)) {
+        rm("ncss_down", envir = .nexgddp_s3_env)
+      }
+    },
+    add = TRUE
+  )
 
   calls <- 0L
   local_mocked_bindings(

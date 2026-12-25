@@ -621,18 +621,20 @@ class TestNcssSubsetFixes:
             lats, lons, north=52.0, south=51.0, east=1.0, west=-1.0
         )
         assert list(lat_idx) == [0, 1]
-        assert np.allclose(
-            lons_norm[lon_idx], [-0.375, -0.125, 0.125, 0.375]
-        )
+        assert np.allclose(lons_norm[lon_idx], [-0.375, -0.125, 0.125, 0.375])
 
-    def test_ncss_always_sends_time_bounds_and_360_day_end(self, tmp_path: Path) -> None:
+    def test_ncss_always_sends_time_bounds_and_360_day_end(
+        self, tmp_path: Path
+    ) -> None:
         nc_path = _write_synthetic_nexgddp_nc(
             tmp_path / "ukesm.nc", "tas", 2020, 360, calendar="360_day"
         )
         nc_bytes = nc_path.read_bytes()
         seen_params: list[dict[str, Any]] = []
 
-        def fake_get(url: str, params: dict[str, Any], headers: dict[str, str], timeout: int):
+        def fake_get(
+            url: str, params: dict[str, Any], headers: dict[str, str], timeout: int
+        ):
             seen_params.append(dict(params))
             resp = MagicMock()
             resp.status_code = 200
@@ -665,7 +667,9 @@ class TestNcssSubsetFixes:
         nc_bytes = nc_path.read_bytes()
         seen_params: list[dict[str, Any]] = []
 
-        def fake_get(url: str, params: dict[str, Any], headers: dict[str, str], timeout: int):
+        def fake_get(
+            url: str, params: dict[str, Any], headers: dict[str, str], timeout: int
+        ):
             seen_params.append(dict(params))
             resp = MagicMock()
             if len(seen_params) == 1:

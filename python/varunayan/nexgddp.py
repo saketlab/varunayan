@@ -63,9 +63,7 @@ _S3_XML_NS = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
 _UA = "varunayan"
 
 
-def _is_regional_bbox(
-    north: float, south: float, east: float, west: float
-) -> bool:
+def _is_regional_bbox(north: float, south: float, east: float, west: float) -> bool:
     """Return True when the requested bbox covers less than 25% of the globe."""
     lat_span = max(0.0, north - south)
     lon_span = (east - west) if east >= west else (360.0 - (west - east))
@@ -77,6 +75,7 @@ def _month_end_day(year: int, month: int, model: str) -> int:
     if model in _360_DAY_MODELS:
         return 30
     return calendar.monthrange(year, month)[1]
+
 
 _VALID_FREQUENCIES: Tuple[str, ...] = ("daily", "monthly", "yearly")
 _VALID_VERSIONS: Tuple[str, ...] = ("latest", "v2.0", "v1.2", "v1.1", "v1.0")

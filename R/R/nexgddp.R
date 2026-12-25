@@ -98,7 +98,9 @@
       if (attempt == 1L) next
       msg <- conditionMessage(res$err)
       if (grepl("timed out|timeout|could not resolve|failed to connect|connection refused",
-                msg, ignore.case = TRUE)) {
+        msg,
+        ignore.case = TRUE
+      )) {
         assign("ncss_down", TRUE, envir = .nexgddp_s3_env)
       }
       return(NULL)
@@ -107,7 +109,8 @@
     status <- httr::status_code(resp)
     if (status == 400L && !retried_day) {
       txt <- tryCatch(httr::content(resp, as = "text", encoding = "UTF-8"),
-                      error = function(e) "")
+        error = function(e) ""
+      )
       if (grepl("dayOfMonth", txt, fixed = TRUE)) {
         fb_day <- if (m_max == 2L) 28L else 30L
         query$time_end <- sprintf("%04d-%02d-%02dT23:59:59Z", as.integer(year), m_max, fb_day)
