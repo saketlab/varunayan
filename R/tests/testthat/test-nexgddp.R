@@ -294,3 +294,108 @@ test_that(".nexgddp_aggregate_frequency sums pr only for accumulation = 'total'"
   # unconverted pr is a rate, so never summed
   expect_equal(by_var(.nexgddp_aggregate_frequency(df, "yearly", convert_units = FALSE))[["pr"]], 2)
 })
+
+test_that("NEX-GDDP NCCS helpers handle regional check, calendars, URL, and lon > 360", {
+  expect_true(.nexgddp_is_regional_bbox(38.5, 6.5, 97.5, 68.0))
+  expect_false(.nexgddp_is_regional_bbox(90, -60, 180, -180))
+
+  expect_equal(.nexgddp_month_end_day(2020L, 2L, "GFDL-ESM4"), 29L)
+  expect_equal(.nexgddp_month_end_day(2021L, 2L, "GFDL-ESM4"), 28L)
+  expect_equal(.nexgddp_month_end_day(2020L, 12L, "UKESM1-0-LL"), 30L)
+  expect_equal(.nexgddp_month_end_day(2020L, 2L, "UKESM1-0-LL"), 30L)
+
+  expect_equal(
+    .nexgddp_nccs_url_from_key("NEX-GDDP-CMIP6/GFDL-ESM4/ssp245/r1i1p1f1/tas/tas_2020.nc"),
+    "https://ds.nccs.nasa.gov/thredds/ncss/grid/AMES/NEX/GDDP-CMIP6/GFDL-ESM4/ssp245/r1i1p1f1/tas/tas_2020.nc"
+  )
+
+  tmp_wrap <- tempfile(fileext = ".nc")
+  on.exit(unlink(tmp_wrap), add = TRUE)
+  make_synthetic_nexgddp_nc(
+    tmp_wrap, "tas", 2020L, 5L,
+    lats = c(51.125, 51.375),
+    lons = c(359.625, 359.875, 360.125, 360.375, 361.125),
+    calendar = "noleap"
+  )
+  df_w <- .nexgddp_read_local_nc(
+    tmp_wrap, "tas", "GFDL-ESM4", "ssp245", 2020L, 1L,
+    north = 52.0, south = 51.0, east = 1.0, west = -1.0, convert_units = TRUE
+  )
+  expect_true(all(c(-0.375, -0.125, 0.125, 0.375) %in% df_w$longitude))
+  expect_false(any(df_w$longitude > 180))
+})
+
+test_that("NEX-GDDP NCCS sends explicit time bounds and retries HTTP 400 dayOfMonth", {
+  on.exit({
+    if (exists("ncss_down", envir = .nexgddp_s3_env, inherits = FALSE)) {
+      rm("ncss_down", envir = .nexgddp_s3_env)
+    }
+  }, add = TRUE)
+
+  tmp_src <- tempfile(fileext = ".nc")
+  on.exit(unlink(tmp_src), add = TRUE)
+  make_synthetic_nexgddp_nc(tmp_src, "tas", 2020L, 365L, calendar = "noleap")
+
+  seen <- list()
+  local_mocked_bindings(
+    GET = function(url, query, ...) {
+      seen[[length(seen) + 1L]] <<- query
+      # Extract write_disk path from unnamed dots
+      dots <- list(...)
+      dest <- NULL
+      for (el in dots) {
+        if (inherits(el, "request") && !is.null(el$output$path)) {
+          dest <- el$output$path
+        }
+      }
+      if (length(seen) == 1L) {
+        return(structure(list(status_code = 400L), class = "response"))
+      }
+      if (!is.null(dest)) file.copy(tmp_src, dest, overwrite = TRUE)
+      structure(list(status_code = 200L), class = "response")
+    },
+    status_code = function(x) x$status_code,
+    content = function(x, ...) "IllegalArgumentException: Value 29 for dayOfMonth",
+    .package = "httr"
+  )
+
+  df <- .nexgddp_try_nccs_ncss(
+    s3_key = "NEX-GDDP-CMIP6/GFDL-ESM4/ssp245/r1i1p1f1/tas/tas_2020.nc",
+    variable = "tas", model = "GFDL-ESM4", scenario = "ssp245",
+    year = 2020L, months = 1:2,
+    north = 19.5, south = 18.0, east = 73.5, west = 72.0,
+    convert_units = TRUE, timeout = 30
+  )
+  expect_equal(length(seen), 2L)
+  expect_equal(seen[[1]]$time_start, "2020-01-01T00:00:00Z")
+  expect_equal(seen[[1]]$time_end, "2020-02-29T23:59:59Z")
+  expect_equal(seen[[2]]$time_end, "2020-02-28T23:59:59Z")
+  expect_s3_class(df, "data.frame")
+  expect_gt(nrow(df), 0L)
+})
+
+test_that("NEX-GDDP NCCS sets ncss_down on repeated timeout and returns NULL", {
+  on.exit({
+    if (exists("ncss_down", envir = .nexgddp_s3_env, inherits = FALSE)) {
+      rm("ncss_down", envir = .nexgddp_s3_env)
+    }
+  }, add = TRUE)
+
+  calls <- 0L
+  local_mocked_bindings(
+    GET = function(...) {
+      calls <<- calls + 1L
+      stop("Operation timed out after 60000 milliseconds")
+    },
+    .package = "httr"
+  )
+  out <- .nexgddp_try_nccs_ncss(
+    s3_key = "NEX-GDDP-CMIP6/GFDL-ESM4/ssp245/r1i1p1f1/tas/tas_2020.nc",
+    variable = "tas", model = "GFDL-ESM4", scenario = "ssp245",
+    year = 2020L, months = 1:12,
+    north = 38.5, south = 6.5, east = 97.5, west = 68.0
+  )
+  expect_null(out)
+  expect_equal(calls, 2L)
+  expect_true(isTRUE(get0("ncss_down", envir = .nexgddp_s3_env, ifnotfound = FALSE)))
+})

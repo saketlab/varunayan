@@ -56,8 +56,27 @@ logger = logging.getLogger(__name__)
 _S3_BASE_URL = "https://nex-gddp-cmip6.s3.us-west-2.amazonaws.com"
 _S3_PREFIX = "NEX-GDDP-CMIP6"
 _NCCS_NCSS_BASE = "https://ds.nccs.nasa.gov/thredds/ncss/grid/AMES/NEX/GDDP-CMIP6"
+_360_DAY_MODELS = frozenset(
+    {"UKESM1-0-LL", "HadGEM3-GC31-LL", "HadGEM3-GC31-MM", "KACE-1-0-G"}
+)
 _S3_XML_NS = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
 _UA = "varunayan"
+
+
+def _is_regional_bbox(
+    north: float, south: float, east: float, west: float
+) -> bool:
+    """Return True when the requested bbox covers less than 25% of the globe."""
+    lat_span = max(0.0, north - south)
+    lon_span = (east - west) if east >= west else (360.0 - (west - east))
+    return (lat_span * lon_span) < 0.25 * 180.0 * 360.0
+
+
+def _month_end_day(year: int, month: int, model: str) -> int:
+    """Return the last valid day of *month* for *model*'s calendar."""
+    if model in _360_DAY_MODELS:
+        return 30
+    return calendar.monthrange(year, month)[1]
 
 _VALID_FREQUENCIES: Tuple[str, ...] = ("daily", "monthly", "yearly")
 _VALID_VERSIONS: Tuple[str, ...] = ("latest", "v2.0", "v1.2", "v1.1", "v1.0")
@@ -583,9 +602,12 @@ def _select_cells(
     west: float,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Latitude and longitude indices inside the box, and longitudes in -180..180."""
-    lons = np.where(lons > 180.0, lons - 360.0, lons)
+    lons = ((lons + 180.0) % 360.0) - 180.0
     lat_idx = np.where((lats >= south) & (lats <= north))[0]
-    lon_idx = np.where((lons >= west) & (lons <= east))[0]
+    if west <= east:
+        lon_idx = np.where((lons >= west) & (lons <= east))[0]
+    else:
+        lon_idx = np.where((lons >= west) | (lons <= east))[0]
     return lat_idx, lon_idx, lons
 
 
@@ -715,7 +737,7 @@ def _try_nccs_ncss_subset(
     east: float,
     west: float,
     convert_units: bool,
-    timeout: int = 20,
+    timeout: int = 60,
     ncss_down: Optional[threading.Event] = None,
 ) -> Optional[pd.DataFrame]:
     """Download the subset from the NASA NCCS subset server (NCSS)."""
@@ -723,6 +745,7 @@ def _try_nccs_ncss_subset(
         return None
     ncss_url = _nccs_ncss_url_from_key(s3_key)
     m_min, m_max = min(months), max(months)
+    end_day = _month_end_day(year, m_max, model)
     # there are no cells south of 60S
     params: Dict[str, Any] = {
         "var": variable,
@@ -730,57 +753,84 @@ def _try_nccs_ncss_subset(
         "south": max(-60.0, south - 0.25),
         "west": max(-180.0, west - 0.25),
         "east": min(180.0, east + 0.25),
+        "time_start": f"{year:04d}-{m_min:02d}-01T00:00:00Z",
+        "time_end": f"{year:04d}-{m_max:02d}-{end_day:02d}T23:59:59Z",
         "accept": "netcdf4",
     }
-    if m_min > 1 or m_max < 12:
-        params["time_start"] = f"{year:04d}-{m_min:02d}-01T00:00:00Z"
-        end_day = calendar.monthrange(year, m_max)[1]
-        params["time_end"] = f"{year:04d}-{m_max:02d}-{end_day:02d}T23:59:59Z"
+    req_timeout = min(timeout, 60)
 
-    try:
-        resp = requests.get(  # nosec B113
-            ncss_url,
-            params=params,
-            headers={"User-Agent": _UA},
-            timeout=min(timeout, 20),
-        )
-        if resp.status_code != 200 or len(resp.content) < 512:
-            logger.debug(
-                "NASA NCCS NCSS returned HTTP %s; falling back to AWS S3.",
-                resp.status_code,
-            )
-            return None
-        with tempfile.NamedTemporaryFile(suffix=".nc", delete=False) as tf:
-            tf.write(resp.content)
-            tmp_path = tf.name
+    retried_day = False
+    for attempt in range(2):
         try:
-            with NETCDF_LOCK, netCDF4.Dataset(tmp_path) as ds:
-                return _extract_from_nc_dataset(
-                    ds,
-                    variable,
-                    model,
-                    scenario,
-                    year,
-                    months,
-                    north,
-                    south,
-                    east,
-                    west,
-                    convert_units,
+            resp = requests.get(  # nosec B113
+                ncss_url,
+                params=params,
+                headers={"User-Agent": _UA},
+                timeout=req_timeout,
+            )
+            if (
+                resp.status_code == 400
+                and not retried_day
+                and "dayOfMonth" in resp.text
+            ):
+                fallback_day = 28 if m_max == 2 else 30
+                params["time_end"] = (
+                    f"{year:04d}-{m_max:02d}-{fallback_day:02d}T23:59:59Z"
                 )
-        finally:
+                retried_day = True
+                continue
+            if resp.status_code != 200 or len(resp.content) < 512:
+                logger.debug(
+                    "NASA NCCS NCSS returned HTTP %s; falling back to AWS S3.",
+                    resp.status_code,
+                )
+                return None
+            with tempfile.NamedTemporaryFile(suffix=".nc", delete=False) as tf:
+                tf.write(resp.content)
+                tmp_path = tf.name
             try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-    except Exception as exc:
-        # an unreachable server would cost the timeout on every file
-        if ncss_down is not None and isinstance(
-            exc, (requests.ConnectionError, requests.Timeout)
-        ):
-            ncss_down.set()
-        logger.debug("NASA NCCS NCSS failed (%s); falling back to AWS S3.", exc)
-        return None
+                with NETCDF_LOCK, netCDF4.Dataset(tmp_path) as ds:
+                    return _extract_from_nc_dataset(
+                        ds,
+                        variable,
+                        model,
+                        scenario,
+                        year,
+                        months,
+                        north,
+                        south,
+                        east,
+                        west,
+                        convert_units,
+                    )
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        except (
+            requests.exceptions.SSLError,
+            requests.exceptions.ChunkedEncodingError,
+        ) as exc:
+            if attempt == 0:
+                logger.debug("NASA NCCS NCSS transient error (%s); retrying.", exc)
+                continue
+            logger.debug("NASA NCCS NCSS failed (%s); falling back to AWS S3.", exc)
+            return None
+        except Exception as exc:
+            if attempt == 0 and isinstance(
+                exc, (requests.ConnectionError, requests.Timeout)
+            ):
+                logger.debug("NASA NCCS NCSS connection retry (%s).", exc)
+                continue
+            # an unreachable server would cost the timeout on every file
+            if ncss_down is not None and isinstance(
+                exc, (requests.ConnectionError, requests.Timeout)
+            ):
+                ncss_down.set()
+            logger.debug("NASA NCCS NCSS failed (%s); falling back to AWS S3.", exc)
+            return None
+    return None
 
 
 def _download_file_parallel_ranges(
@@ -922,20 +972,9 @@ def _fetch_single_year(
         resolved_ver,
     )
 
-    df = _try_fsspec_h5netcdf(
-        s3_url,
-        variable,
-        model,
-        scenario,
-        months,
-        north,
-        south,
-        east,
-        west,
-        convert_units,
-    )
-
-    if _incomplete(df, months):
+    df: Optional[pd.DataFrame] = None
+    # Server-side NCSS cropping is ~24x faster than pulling global daily chunks over S3.
+    if _is_regional_bbox(north, south, east, west):
         df = _try_nccs_ncss_subset(
             s3_key,
             variable,
@@ -950,6 +989,21 @@ def _fetch_single_year(
             convert_units,
             timeout=timeout,
             ncss_down=ncss_down,
+        )
+
+    # Serial fsspec range reads only pay off for very short windows (<= 2 months).
+    if _incomplete(df, months) and len(months) <= 2:
+        df = _try_fsspec_h5netcdf(
+            s3_url,
+            variable,
+            model,
+            scenario,
+            months,
+            north,
+            south,
+            east,
+            west,
+            convert_units,
         )
 
     if _incomplete(df, months):

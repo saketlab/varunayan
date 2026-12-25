@@ -578,25 +578,121 @@ def test_truncated_year_is_retried_and_never_cached():
         timeout=5,
         retry_attempts=1,
     )
+    # NCSS-first: succeeds without touching fsspec or S3 full download.
     with (
         patch.object(nexgddp, "_resolve_s3_key", return_value=("k.nc", "v2.0")),
-        patch.object(nexgddp, "_try_fsspec_h5netcdf", return_value=_year_frame(1)),
         patch.object(
             nexgddp, "_try_nccs_ncss_subset", return_value=_year_frame(365)
         ) as ncss,
+        patch.object(nexgddp, "_try_fsspec_h5netcdf") as fsspec_mock,
+        patch.object(nexgddp, "_download_file_parallel_ranges") as dl_mock,
     ):
         assert len(nexgddp._fetch_single_year(**args)) == 365
     ncss.assert_called_once()
+    fsspec_mock.assert_not_called()
+    dl_mock.assert_not_called()
     assert cache.cache_stats()["nexgddp_files"] == 1
 
+    # Truncated NCSS skips fsspec for >=3 months and falls back to S3 download; never caches truncated result.
     with (
         patch.object(nexgddp, "_resolve_s3_key", return_value=("k.nc", "v2.0")),
-        patch.object(nexgddp, "_try_fsspec_h5netcdf", return_value=_year_frame(1)),
         patch.object(nexgddp, "_try_nccs_ncss_subset", return_value=_year_frame(1)),
-        patch.object(nexgddp, "_download_file_parallel_ranges"),
+        patch.object(nexgddp, "_try_fsspec_h5netcdf") as fsspec_mock,
+        patch.object(nexgddp, "_download_file_parallel_ranges") as dl_mock,
         patch.object(nexgddp.netCDF4, "Dataset"),
         patch.object(nexgddp, "_extract_from_nc_dataset", return_value=_year_frame(1)),
         pytest.warns(UserWarning, match="has 1 days; it is not cached"),
     ):
         nexgddp._fetch_single_year(**{**args, "year": 2011})
+    fsspec_mock.assert_not_called()
+    dl_mock.assert_called_once()
     assert cache.cache_stats()["nexgddp_files"] == 1
+
+
+class TestNcssSubsetFixes:
+    def test_is_regional_bbox(self) -> None:
+        assert nx._is_regional_bbox(38.5, 6.5, 97.5, 68.0) is True
+        assert nx._is_regional_bbox(90.0, -60.0, 180.0, -180.0) is False
+
+    def test_select_cells_wraps_lon_gt_360(self) -> None:
+        lats = np.array([51.125, 51.375])
+        lons = np.array([359.625, 359.875, 360.125, 360.375, 361.125])
+        lat_idx, lon_idx, lons_norm = nx._select_cells(
+            lats, lons, north=52.0, south=51.0, east=1.0, west=-1.0
+        )
+        assert list(lat_idx) == [0, 1]
+        assert np.allclose(
+            lons_norm[lon_idx], [-0.375, -0.125, 0.125, 0.375]
+        )
+
+    def test_ncss_always_sends_time_bounds_and_360_day_end(self, tmp_path: Path) -> None:
+        nc_path = _write_synthetic_nexgddp_nc(
+            tmp_path / "ukesm.nc", "tas", 2020, 360, calendar="360_day"
+        )
+        nc_bytes = nc_path.read_bytes()
+        seen_params: list[dict[str, Any]] = []
+
+        def fake_get(url: str, params: dict[str, Any], headers: dict[str, str], timeout: int):
+            seen_params.append(dict(params))
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.content = nc_bytes
+            resp.text = ""
+            return resp
+
+        with patch("varunayan.nexgddp.requests.get", side_effect=fake_get):
+            df = nx._try_nccs_ncss_subset(
+                "NEX-GDDP-CMIP6/UKESM1-0-LL/ssp245/r1i1p1f2/tas/tas_day_UKESM1-0-LL_ssp245_r1i1p1f2_gn_2020_v2.0.nc",
+                "tas",
+                "UKESM1-0-LL",
+                "ssp245",
+                2020,
+                list(range(1, 13)),
+                19.5,
+                18.0,
+                73.5,
+                72.0,
+                True,
+            )
+        assert df is not None and df["date"].nunique() == 360
+        assert seen_params[0]["time_start"] == "2020-01-01T00:00:00Z"
+        assert seen_params[0]["time_end"] == "2020-12-30T23:59:59Z"
+
+    def test_ncss_retries_http_400_day_of_month(self, tmp_path: Path) -> None:
+        nc_path = _write_synthetic_nexgddp_nc(
+            tmp_path / "gfdl.nc", "tas", 2020, 365, calendar="noleap"
+        )
+        nc_bytes = nc_path.read_bytes()
+        seen_params: list[dict[str, Any]] = []
+
+        def fake_get(url: str, params: dict[str, Any], headers: dict[str, str], timeout: int):
+            seen_params.append(dict(params))
+            resp = MagicMock()
+            if len(seen_params) == 1:
+                resp.status_code = 400
+                resp.content = b"dayOfMonth"
+                resp.text = "IllegalArgumentException: Value 29 for dayOfMonth"
+            else:
+                resp.status_code = 200
+                resp.content = nc_bytes
+                resp.text = ""
+            return resp
+
+        with patch("varunayan.nexgddp.requests.get", side_effect=fake_get):
+            df = nx._try_nccs_ncss_subset(
+                "NEX-GDDP-CMIP6/GFDL-ESM4/ssp245/r1i1p1f1/tas/tas_day_GFDL-ESM4_ssp245_r1i1p1f1_gr1_2020_v2.0.nc",
+                "tas",
+                "GFDL-ESM4",
+                "ssp245",
+                2020,
+                [1, 2],
+                19.5,
+                18.0,
+                73.5,
+                72.0,
+                True,
+            )
+        assert len(seen_params) == 2
+        assert seen_params[0]["time_end"] == "2020-02-29T23:59:59Z"
+        assert seen_params[1]["time_end"] == "2020-02-28T23:59:59Z"
+        assert df is not None and not df.empty

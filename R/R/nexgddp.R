@@ -17,7 +17,118 @@
 
 .NEXGDDP_S3_BASE <- "https://nex-gddp-cmip6.s3.us-west-2.amazonaws.com"
 .NEXGDDP_S3_PREFIX <- "NEX-GDDP-CMIP6"
+.NEXGDDP_NCCS_BASE <- "https://ds.nccs.nasa.gov/thredds/ncss/grid/AMES/NEX/GDDP-CMIP6"
+.NEXGDDP_360_DAY_MODELS <- c(
+  "UKESM1-0-LL", "HadGEM3-GC31-LL", "HadGEM3-GC31-MM", "KACE-1-0-G"
+)
 .NEXGDDP_UA <- "varunayan"
+
+.nexgddp_is_regional_bbox <- function(north, south, east, west) {
+  lat_span <- max(0, north - south)
+  lon_span <- if (east >= west) (east - west) else (360 - (west - east))
+  (lat_span * lon_span) < 0.25 * 180 * 360
+}
+
+.nexgddp_month_end_day <- function(year, month, model) {
+  if (model %in% .NEXGDDP_360_DAY_MODELS) {
+    return(30L)
+  }
+  year <- as.integer(year)
+  month <- as.integer(month)
+  if (month == 2L) {
+    is_leap <- (year %% 4L == 0L && year %% 100L != 0L) || (year %% 400L == 0L)
+    return(if (is_leap) 29L else 28L)
+  }
+  if (month %in% c(4L, 6L, 9L, 11L)) 30L else 31L
+}
+
+.nexgddp_nccs_url_from_key <- function(s3_key) {
+  prefix <- paste0(.NEXGDDP_S3_PREFIX, "/")
+  rel <- if (startsWith(s3_key, prefix)) {
+    substring(s3_key, nchar(prefix) + 1L)
+  } else {
+    s3_key
+  }
+  paste0(.NEXGDDP_NCCS_BASE, "/", rel)
+}
+
+.nexgddp_try_nccs_ncss <- function(s3_key, variable, model, scenario,
+                                   year, months,
+                                   north, south, east, west,
+                                   convert_units = TRUE,
+                                   timeout = 60) {
+  if (isTRUE(get0("ncss_down", envir = .nexgddp_s3_env, ifnotfound = FALSE))) {
+    return(NULL)
+  }
+  ncss_url <- .nexgddp_nccs_url_from_key(s3_key)
+  m_min <- min(as.integer(months))
+  m_max <- max(as.integer(months))
+  end_day <- .nexgddp_month_end_day(year, m_max, model)
+  query <- list(
+    var = variable,
+    north = min(90, north + 0.25),
+    south = max(-60, south - 0.25),
+    west = max(-180, west - 0.25),
+    east = min(180, east + 0.25),
+    time_start = sprintf("%04d-%02d-01T00:00:00Z", as.integer(year), m_min),
+    time_end = sprintf("%04d-%02d-%02dT23:59:59Z", as.integer(year), m_max, end_day),
+    accept = "netcdf4"
+  )
+  req_timeout <- min(timeout, 60)
+
+  tmp_nc <- tempfile(pattern = "nexgddp_ncss_", fileext = ".nc")
+  on.exit(unlink(tmp_nc), add = TRUE)
+
+  retried_day <- FALSE
+  for (attempt in seq_len(2L)) {
+    res <- tryCatch(
+      {
+        resp <- httr::GET(
+          ncss_url,
+          query = query,
+          httr::user_agent(.NEXGDDP_UA),
+          httr::write_disk(tmp_nc, overwrite = TRUE),
+          httr::timeout(req_timeout)
+        )
+        list(ok = TRUE, resp = resp)
+      },
+      error = function(e) list(ok = FALSE, err = e)
+    )
+    if (!isTRUE(res$ok)) {
+      if (attempt == 1L) next
+      msg <- conditionMessage(res$err)
+      if (grepl("timed out|timeout|could not resolve|failed to connect|connection refused",
+                msg, ignore.case = TRUE)) {
+        assign("ncss_down", TRUE, envir = .nexgddp_s3_env)
+      }
+      return(NULL)
+    }
+    resp <- res$resp
+    status <- httr::status_code(resp)
+    if (status == 400L && !retried_day) {
+      txt <- tryCatch(httr::content(resp, as = "text", encoding = "UTF-8"),
+                      error = function(e) "")
+      if (grepl("dayOfMonth", txt, fixed = TRUE)) {
+        fb_day <- if (m_max == 2L) 28L else 30L
+        query$time_end <- sprintf("%04d-%02d-%02dT23:59:59Z", as.integer(year), m_max, fb_day)
+        retried_day <- TRUE
+        next
+      }
+    }
+    fsize <- if (file.exists(tmp_nc)) file.info(tmp_nc)$size else 0
+    if (status != 200L || fsize < 512) {
+      return(NULL)
+    }
+    return(tryCatch(
+      .nexgddp_read_local_nc(
+        tmp_nc, variable, model, scenario, year, months,
+        north, south, east, west, convert_units
+      ),
+      error = function(e) NULL
+    ))
+  }
+  NULL
+}
 
 .NEXGDDP_FREQUENCIES <- c("daily", "monthly", "yearly")
 .NEXGDDP_VERSIONS <- c("latest", "v2.0", "v1.2", "v1.1", "v1.0")
@@ -611,7 +722,7 @@ list_nexgddp_models <- function(...) {
 
   lats <- as.numeric(ncdf4::ncvar_get(nc, "lat"))
   lons_raw <- as.numeric(ncdf4::ncvar_get(nc, "lon"))
-  lons_norm <- ifelse(lons_raw > 180, lons_raw - 360, lons_raw)
+  lons_norm <- ifelse(lons_raw > 180, ((lons_raw + 180) %% 360) - 180, lons_raw)
 
   lat_idx <- which(lats >= south & lats <= north)
   lon_idx <- which(lons_norm >= west & lons_norm <= east)
@@ -695,18 +806,42 @@ list_nexgddp_models <- function(...) {
   ))
 
   df <- NULL
-  for (attempt in seq_len(retry_attempts)) {
+  # Server-side NCSS cropping is ~24x faster than pulling global daily chunks over S3.
+  if (.nexgddp_is_regional_bbox(north, south, east, west)) {
     df <- tryCatch(
-      .nexgddp_read_terra_vsicurl(
-        s3_url, variable, model, scenario, year, months,
-        north, south, east, west, convert_units
+      .nexgddp_try_nccs_ncss(
+        s3_key = resolved$key,
+        variable = variable,
+        model = model,
+        scenario = scenario,
+        year = year,
+        months = months,
+        north = north,
+        south = south,
+        east = east,
+        west = west,
+        convert_units = convert_units,
+        timeout = timeout
       ),
-      error = function(e) {
-        if (attempt < retry_attempts) Sys.sleep(1.5 * attempt)
-        NULL
-      }
+      error = function(e) NULL
     )
-    if (!.nexgddp_incomplete(df, months)) break
+  }
+
+  # Serial /vsicurl/ range reads only pay off for very short windows (<= 2 months).
+  if (.nexgddp_incomplete(df, months) && length(months) <= 2L) {
+    for (attempt in seq_len(retry_attempts)) {
+      df <- tryCatch(
+        .nexgddp_read_terra_vsicurl(
+          s3_url, variable, model, scenario, year, months,
+          north, south, east, west, convert_units
+        ),
+        error = function(e) {
+          if (attempt < retry_attempts) Sys.sleep(1.5 * attempt)
+          NULL
+        }
+      )
+      if (!.nexgddp_incomplete(df, months)) break
+    }
   }
 
   if (.nexgddp_incomplete(df, months)) {
