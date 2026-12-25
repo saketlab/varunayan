@@ -17,6 +17,21 @@ def isolated_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("VARUNAYAN_CACHE_DIR", str(tmp_path / "varunayan_cache"))
 
 
+@pytest.fixture(autouse=True)
+def has_credentials(monkeypatch):
+    """auto picks the same source on every machine."""
+    monkeypatch.setattr("varunayan.core.has_cds_credentials", lambda: True)
+
+
+@pytest.fixture(autouse=True)
+def no_s3(request, monkeypatch):
+    """Keep auto off S3; test_aws_s3.py patches the downloads itself."""
+    if request.module.__name__.split(".")[-1] != "test_aws_s3":
+        monkeypatch.setattr(
+            "varunayan.download.aws_s3._unsupported", lambda *_: "disabled in tests"
+        )
+
+
 @pytest.fixture
 def temp_dir():
     """Create and cleanup a temporary directory"""

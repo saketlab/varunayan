@@ -12,6 +12,7 @@ import pytest
 from varunayan import cache
 from varunayan.core import _era5_point_series
 from varunayan.download import era5_downloader as dl
+from varunayan.download.aws_s3 import aws_s3_key
 
 
 def test_cache_dir_honours_env(tmp_path, monkeypatch):
@@ -43,6 +44,17 @@ def test_key_matches_r():
         }
     )
     assert key == "nexgddp_c870d71297f7525abfbe5a1c47ca7346"
+
+
+def test_aws_s3_key_matches_r():
+    # the same fields give this key in R/tests/testthat/test-aws-s3.R
+    key = aws_s3_key(
+        "2m_temperature",
+        dt.datetime(2019, 5, 1),
+        dt.datetime(2019, 5, 31),
+        [19.25, 72.75, 19.0, 73.0],
+    )
+    assert key == "era5_83e4f2ffa44e52cb9804bd05fb48eb29"
 
 
 def test_frame_round_trip():

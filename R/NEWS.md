@@ -1,3 +1,16 @@
+# varunayan (development version)
+
+* `era5ify_bbox()`, `era5ify_geojson()` and `era5ify_point()` have a `source`
+  argument. `"aws_s3"` reads single-level analysis variables at 0.25 degrees
+  from the public `nsf-ncar-era5` bucket, with no CDS account. The default,
+  `"auto"`, picks CDS or S3, and also uses S3 if the CDS queue is full.
+* ERA5 and CMIP6 requests go to the CDS one at a time, because the CDS limits
+  the queued requests per dataset.
+* When the CDS queue is full, ERA5 and CMIP6 downloads wait 60 seconds before
+  each retry.
+* CDS keys from `CDS_API_KEY` and `~/.cdsapirc` are set for the session only.
+  `setup_cds_credentials()` works when the system keyring is locked.
+
 # varunayan 0.5.0
 
 ## Changed results

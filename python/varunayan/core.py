@@ -8,7 +8,7 @@ import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import geopandas as gpd
 import numpy as np
@@ -23,11 +23,19 @@ from .cache import (
     save_cached_frame,
     source_cache_key,
 )
-from .config import CDSAuthError, ensure_cdsapi_config, set_v_config
+from .config import (
+    CDSAuthError,
+    ensure_cdsapi_config,
+    has_cds_credentials,
+    set_v_config,
+)
 from .download import (
+    aws_s3_refusal,
+    download_era5_aws_s3,
     download_era5_pressure_lvl,
     download_era5_single_lvl,
     download_era5_timeseries,
+    resolve_era5_source,
     set_v_downloader,
 )
 from .processing import (
@@ -84,9 +92,10 @@ class ProcessingParams:
     use_cache: bool = True
     level: str = "union"
     failed_chunks: Optional[List[str]] = None
-    # set on each chunk: "monthly" (monthly means), "hourly" or "daily" (statistics)
+    # set on each chunk: "monthly" (means), "hourly", "daily" (statistics) or "aws_s3"
     product: str = "hourly"
     statistic: Optional[str] = None
+    source: str = "auto"
 
     @property
     def shift(self) -> bool:
@@ -98,6 +107,10 @@ class CDSRequestFailed(RuntimeError):
     """CDS refused a request, or every attempt to download it failed."""
 
 
+class CDSQueueFull(CDSRequestFailed):
+    """The CDS queue stayed full after every retry."""
+
+
 class CDSRequestTooLarge(RuntimeError):
     """CDS refused the request as too large; a smaller request can succeed."""
 
@@ -105,6 +118,19 @@ class CDSRequestTooLarge(RuntimeError):
 def _is_queue_full(message: str) -> bool:
     """CDS refuses a request while the user has too many queued for the dataset."""
     return "Maximum number queued requests" in message
+
+
+def _retry_wait(message: str, default: float) -> float:
+    """Seconds to wait before CDS is asked again."""
+    if not _is_queue_full(message):
+        return default
+    logger.warning("CDS queued-request limit reached; cancel stale CDS jobs.")
+    return 60
+
+
+def _is_job_failure(message: str) -> bool:
+    """CDS accepted the job, then it failed."""
+    return bool(re.search(r"(job|request) has failed", message, re.I))
 
 
 def _is_size_error(message: str) -> bool:
@@ -203,15 +229,17 @@ def download_with_retry(
                 raise CDSRequestFailed(error_msg) from e
 
             if attempt < max_retries:
-                time.sleep(retry_delay)
+                time.sleep(_retry_wait(error_msg, retry_delay))
             else:
                 logger.error(
                     f"  {Colors.RED}✗ All {max_retries + 1} download attempts failed{Colors.RESET}"
                 )
                 # as in R: a generic failure of a long request is taken as size
                 span = (params.end_date - params.start_date).days
-                if "Request has failed" in error_msg and span > 400:
+                if _is_job_failure(error_msg) and span > 400:
                     raise CDSRequestTooLarge(error_msg) from e
+                if _is_queue_full(error_msg):
+                    raise CDSQueueFull(error_msg) from e
                 raise CDSRequestFailed(error_msg) from e
 
     raise RuntimeError("Download failed after maximum retries")
@@ -220,7 +248,9 @@ def download_with_retry(
 # fields (variable x time step x level) per request
 CDS_FIELD_LIMIT_HOURLY = 120_000
 CDS_FIELD_LIMIT_MONTHLY = 10_000
-CDS_WORKERS = 3
+# CDS limits the queued requests per dataset
+CDS_WORKERS = 1
+AWS_S3_WORKERS = 4
 
 
 def _monthly_means(params: ProcessingParams) -> bool:
@@ -259,12 +289,36 @@ def _needs_shift(product: str, frequency: str, variables: List[str]) -> bool:
     )
 
 
+def _aws_s3_chunks(params: ProcessingParams) -> List[ProcessingParams]:
+    """One chunk per month, as R's .aws_s3_chunks().
+
+    Monthly and yearly data take whole months, as the monthly-means product does.
+    """
+    whole = params.frequency in ("monthly", "yearly")
+    chunks = []
+    for month in pd.period_range(params.start_date, params.end_date, freq="M"):
+        first = dt.datetime(month.year, month.month, 1)
+        last = dt.datetime(month.year, month.month, month.days_in_month)
+        chunks.append(
+            replace(
+                params,
+                start_date=first if whole else max(first, params.start_date),
+                end_date=last if whole else min(last, params.end_date),
+                product="aws_s3",
+                statistic=None,
+            )
+        )
+    return chunks
+
+
 def _era5_chunks(params: ProcessingParams) -> List[ProcessingParams]:
     """Chunks of a request, as R's .era5_chunks().
 
     A monthly chunk is whole years or months of one year: CDS takes every
     year x month pair.
     """
+    if params.product == "aws_s3":
+        return _aws_s3_chunks(params)
     start, end = params.start_date, params.end_date
     one_day = dt.timedelta(days=1)
 
@@ -409,18 +463,37 @@ def process_time_chunks(
     params: ProcessingParams,
     process_func: Callable[[ProcessingParams], Optional[pd.DataFrame]],
 ) -> Optional[pd.DataFrame]:
-    """Download and process the chunks of a request, CDS_WORKERS at a time.
+    """Download and process the chunks of a request.
 
     A chunk CDS refuses as too large is split in two. A failed chunk is left
-    out with a warning; an authentication failure stops the run.
+    out with a warning; an authentication failure stops the run. Once a
+    product's queue stays full, its other chunks fail at once, or come from S3
+    if the source is auto.
     """
     chunks = _era5_chunks(params)
     total = len(chunks)
+    full_queues: Set[str] = set()
+
+    def queue_full(p: ProcessingParams) -> List[pd.DataFrame]:
+        full_queues.add(p.product)
+        refusal: Optional[str] = "source='cds'"
+        if p.source == "auto":
+            refusal = aws_s3_refusal(
+                p.variables, p.dataset_type, p.resolution, p.end_date
+            )
+        if refusal:
+            raise CDSQueueFull(f"The CDS queue is full; no S3 data: {refusal}")
+        always_logger.warning("The CDS queue is full; reading ERA5 from AWS S3")
+        return [df for c in _aws_s3_chunks(p) for df in run(c)]
 
     def run(p: ProcessingParams, depth: int = 0) -> List[pd.DataFrame]:
+        if p.product in full_queues:
+            return queue_full(p)
         try:
             df = process_func(p)
             return [] if df is None else [df]
+        except CDSQueueFull:
+            return queue_full(p)
         except CDSRequestTooLarge:
             halves = _split_chunk(
                 p.start_date, p.end_date, p.product == "monthly", depth
@@ -455,8 +528,7 @@ def process_time_chunks(
 
     all_data: List[pd.DataFrame] = []
     failed_chunks: List[str] = []
-    # CDS takes daily statistics one request at a time
-    workers = 1 if any(p.product == "daily" for p in chunks) else CDS_WORKERS
+    workers = AWS_S3_WORKERS if chunks[0].product == "aws_s3" else CDS_WORKERS
     with ThreadPoolExecutor(max_workers=min(workers, total)) as pool:
         futures = [pool.submit(run, p) for p in chunks]
         for i, (p, future) in enumerate(zip(chunks, futures), 1):
@@ -467,6 +539,11 @@ def process_time_chunks(
                     f.cancel()
                 raise
             except Exception as e:
+                # a lost month biases the longer means
+                if p.product == "aws_s3":
+                    for f in futures:
+                        f.cancel()
+                    raise
                 logger.error(
                     f"  {Colors.RED}✗ Error processing chunk {i}: {e}{Colors.RESET}"
                 )
@@ -489,8 +566,7 @@ def process_time_chunks(
 
 
 # pyright: reportUnknownMemberType=false
-def process_era5_data(params: ProcessingParams) -> Optional[pd.DataFrame]:
-    """Download one chunk and return its wide grid, trimmed to the region and dates."""
+def _cds_datasets(params: ProcessingParams) -> List[xr.Dataset]:
     download_func = (
         download_era5_pressure_lvl
         if params.pressure_levels
@@ -516,6 +592,48 @@ def process_era5_data(params: ProcessingParams) -> Optional[pd.DataFrame]:
                 )
     if not _in_cache(download_file) and os.path.exists(download_file):
         os.remove(download_file)
+    return datasets
+
+
+def _aws_s3_datasets(params: ProcessingParams, reduce: bool) -> List[xr.Dataset]:
+    """Datasets of an S3 chunk; reduce gives daily or monthly means.
+
+    Every S3 variable is a mean, so two steps give the same result.
+    """
+    datasets = download_era5_aws_s3(
+        params.variables,
+        params.start_date,
+        params.end_date,
+        north=float(params.north),  # type: ignore[arg-type]
+        west=float(params.west),  # type: ignore[arg-type]
+        south=float(params.south),  # type: ignore[arg-type]
+        east=float(params.east),  # type: ignore[arg-type]
+        use_cache=params.use_cache,
+    )
+    if not reduce or params.frequency == "hourly":
+        return datasets
+    daily = params.frequency in ("daily", "weekly")
+    return [_mean_every(ds, 24 if daily else ds.sizes["valid_time"]) for ds in datasets]
+
+
+def _mean_every(ds: xr.Dataset, hours: int) -> xr.Dataset:
+    out = ds.isel(valid_time=slice(None, None, hours)).astype("float64")
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "Mean of empty slice")
+        for name, var in ds.data_vars.items():
+            steps = var.values.reshape(-1, hours, *var.shape[1:])
+            out[name].values[:] = np.nanmean(steps, axis=1, dtype="float64")
+    return out
+
+
+def process_era5_data(
+    params: ProcessingParams, reduce: bool = False
+) -> Optional[pd.DataFrame]:
+    """Download one chunk and return its wide grid, trimmed to the region and dates."""
+    if params.product == "aws_s3":
+        datasets = _aws_s3_datasets(params, reduce)
+    else:
+        datasets = _cds_datasets(params)
 
     if not datasets:
         raise ValueError("No valid datasets were processed")
@@ -541,6 +659,8 @@ def process_era5_data(params: ProcessingParams) -> Optional[pd.DataFrame]:
         dup_cols.append("pressure_level")
     df = df.drop_duplicates(subset=dup_cols)
 
+    if params.product == "aws_s3":
+        return pd.DataFrame(df)
     if params.product != "monthly":
         return _to_period_start(df, params.start_date, params.end_date, params.shift)
     # monthly means are stamped on the first of the month
@@ -552,26 +672,32 @@ def process_era5_data(params: ProcessingParams) -> Optional[pd.DataFrame]:
     return pd.DataFrame(df)
 
 
-def _process_to_months(params: ProcessingParams) -> Optional[pd.DataFrame]:
-    """process_era5_data(), with hourly maxima and minima reduced to months.
-
-    Keeps long monthly and yearly requests out of memory.
-    """
-    df = process_era5_data(params)
-    if df is None or params.product != "hourly":
+def _process_reduced(params: ProcessingParams) -> Optional[pd.DataFrame]:
+    """process_era5_data(), reduced early to keep long requests out of memory."""
+    df = process_era5_data(params, reduce=True)
+    to_months = params.frequency in ("monthly", "yearly")
+    if df is None or params.product != "hourly" or not to_months:
         return df
+    how = {get_aggregation_method(str(c)) for c in _value_columns(df)}
+    # only maxima and minima give the same result in two steps
+    return _to_months(df) if how and how <= {"max", "min"} else df
+
+
+def _value_columns(df: pd.DataFrame) -> List[str]:
+    ids = {"valid_time", "latitude", "longitude", "pressure_level", "feature"}
+    ids.update(exclude_cols)
+    return [c for c in df.columns if c not in ids]
+
+
+def _to_months(df: pd.DataFrame) -> pd.DataFrame:
     keys = ["valid_time", "latitude", "longitude"]
     if "pressure_level" in df.columns:
         keys.append("pressure_level")
-    how = {
-        c: get_aggregation_method(str(c))
-        for c in df.columns
-        if c not in keys and c not in exclude_cols
-    }
-    # only maxima and minima give the same result in two steps
-    if not how or not set(how.values()) <= {"max", "min"}:
-        return df
+    methods = {c: get_aggregation_method(str(c)) for c in _value_columns(df)}
+    how = {c: m if m in ("max", "min") else "mean" for c, m in methods.items()}
     month = df["valid_time"].dt.to_period("M").dt.start_time
+    # float32 means lose digits
+    df = df.astype(dict.fromkeys(how, "float64"))
     return pd.DataFrame(
         df.assign(valid_time=month).groupby(keys, as_index=False).agg(how)
     )
@@ -590,8 +716,10 @@ def aggregate_and_save(
         f"{Colors.BLUE}AGGREGATING DATA ({params.frequency.upper()}){Colors.RESET}"
     )
     start_time = time.time()
+    # yearly means need one row per month; raw S3 data is hourly
+    grid = _to_months(df) if save_raw and params.frequency == "yearly" else df
     result = to_long_grid(
-        df, params.frequency, params.convert_units, params.accumulation, dropna=True
+        grid, params.frequency, params.convert_units, params.accumulation, dropna=True
     )
     logger.info(f"Aggregation completed in:   {time.time() - start_time:.2f} seconds")
 
@@ -687,14 +815,28 @@ def process_era5(params: ProcessingParams, save_raw: bool) -> pd.DataFrame:
 
     print_processing_strategy(params)
 
-    to_months = params.frequency in ("monthly", "yearly") and not save_raw
-    processed_df = process_time_chunks(
-        params, _process_to_months if to_months else process_era5_data
+    source, reason = resolve_era5_source(
+        params.source,
+        params.variables,
+        params.dataset_type,
+        params.resolution,
+        params.frequency,
+        params.start_date,
+        params.end_date,
+        has_cds_creds=has_cds_credentials(),
+    )
+    if params.source == "auto":
+        always_logger.info(f"ERA5 source: {source} ({reason})")
+    if source == "aws_s3":
+        params.product = "aws_s3"
+
+    df = process_time_chunks(
+        params, process_era5_data if save_raw else _process_reduced
     )
 
-    if processed_df is None:
+    if df is None:
         raise ValueError("No valid data processed during chunking.")
-    final_result = aggregate_and_save(params, processed_df, save_raw)
+    final_result = aggregate_and_save(params, df, save_raw)
     print_processing_footer(params, final_result, total_start_time)
     return final_result
 
@@ -917,6 +1059,7 @@ def era5ify_geojson(
     use_cache: bool = True,
     level: str = "union",
     dist_features: Optional[List[str]] = None,
+    source: str = "auto",
 ) -> pd.DataFrame:
     """Download ERA5 data for the grid cells inside a GeoJSON region.
 
@@ -937,6 +1080,10 @@ def era5ify_geojson(
             radiation) at daily or coarser frequency: 'total' (sum over each
             period) or 'daily_mean' (mean daily amount, for example mm/day).
         use_cache: Reuse the downloaded grid for an identical request.
+        source: 'cds' (Copernicus Climate Data Store), 'aws_s3' (the public
+            nsf-ncar-era5 bucket: no credentials, single-level analysis
+            variables at 0.25 degrees, needs the s3 extra) or 'auto', which
+            picks one and also uses S3 if the CDS queue is full.
         level: 'union' gives one row for each grid cell inside the union of
             the features. 'feature' gives one row for each feature (for
             example each district), with the mean of the cells inside it and
@@ -975,6 +1122,7 @@ def era5ify_geojson(
         accumulation=accumulation,
         use_cache=use_cache,
         level=level,
+        source=source,
     )
     return process_era5(params, save_raw)
 
@@ -997,6 +1145,7 @@ def era5ify_bbox(
     convert_units: bool = True,
     accumulation: str = "total",
     use_cache: bool = True,
+    source: str = "auto",
 ) -> pd.DataFrame:
     """Download ERA5 data for the grid cells in a bounding box.
 
@@ -1020,6 +1169,10 @@ def era5ify_bbox(
             radiation) at daily or coarser frequency: 'total' (sum over each
             period) or 'daily_mean' (mean daily amount, for example mm/day).
         use_cache: Reuse the downloaded grid for an identical request.
+        source: 'cds' (Copernicus Climate Data Store), 'aws_s3' (the public
+            nsf-ncar-era5 bucket: no credentials, single-level analysis
+            variables at 0.25 degrees, needs the s3 extra) or 'auto', which
+            picks one and also uses S3 if the CDS queue is full.
     """
     check_accumulation(accumulation)
     start_dt = parse_date(start_date)
@@ -1046,6 +1199,7 @@ def era5ify_bbox(
         convert_units=convert_units,
         accumulation=accumulation,
         use_cache=use_cache,
+        source=source,
     )
     return process_era5(params, save_raw)
 
@@ -1066,6 +1220,7 @@ def era5ify_point(
     accumulation: str = "total",
     use_cache: bool = True,
     use_timeseries_api: Optional[bool] = None,
+    source: str = "auto",
 ) -> pd.DataFrame:
     """Download ERA5 data for the grid cell nearest to a point.
 
@@ -1089,6 +1244,10 @@ def era5ify_point(
             radiation) at daily or coarser frequency: 'total' (sum over each
             period) or 'daily_mean' (mean daily amount, for example mm/day).
         use_cache: Reuse the downloaded grid for an identical request.
+        source: 'cds' (Copernicus Climate Data Store), 'aws_s3' (the public
+            nsf-ncar-era5 bucket: no credentials, single-level analysis
+            variables at 0.25 degrees, needs the s3 extra) or 'auto', which
+            picks one and also uses S3 if the CDS queue is full.
         use_timeseries_api: Use the CDS time-series endpoint, which returns
             the hourly point series directly and is much faster than a gridded
             download; daily and weekly data aggregate it. The default (None)
@@ -1101,21 +1260,32 @@ def era5ify_point(
     if not -180 <= lon <= 180:
         raise ValueError(f"Invalid longitude: {lon}. Must be between -180 and 180")
 
-    supported = dataset_type.lower() == "single" and frequency in (
-        "hourly",
-        "daily",
-        "weekly",
+    start, end = parse_date(start_date), parse_date(end_date)
+    supported = (
+        source != "aws_s3"
+        and dataset_type.lower() == "single"
+        and frequency in ("hourly", "daily", "weekly")
     )
     if use_timeseries_api and not supported:
         raise ValueError(
-            "use_timeseries_api needs dataset_type='single' and an hourly, daily "
-            "or weekly frequency"
+            "use_timeseries_api needs source='cds' or 'auto', dataset_type='single' "
+            "and an hourly, daily or weekly frequency"
         )
     if use_timeseries_api is None:
-        use_timeseries_api = supported
+        chosen, _ = resolve_era5_source(
+            source,
+            variables,
+            dataset_type,
+            0.25,
+            frequency,
+            start,
+            end,
+            has_cds_creds=has_cds_credentials(),
+            is_point=True,
+        )
+        use_timeseries_api = supported and chosen == "cds"
     if use_timeseries_api:
         set_verbosity(verbosity)
-        start, end = parse_date(start_date), parse_date(end_date)
         shift = _needs_shift("hourly", frequency, variables)
         try:
             series = _era5_point_series(
@@ -1168,6 +1338,7 @@ def era5ify_point(
         convert_units=convert_units,
         accumulation=accumulation,
         use_cache=use_cache,
+        source=source,
     )
     # a tie goes to the lowest latitude, then longitude, as in R
     cells = data[["latitude", "longitude"]].drop_duplicates()

@@ -316,12 +316,8 @@ test_that("get_cds_credentials prefers the CDS_API_KEY environment variable", {
   old_key <- Sys.getenv("CDS_API_KEY", NA)
   on.exit(if (is.na(old_key)) Sys.unsetenv("CDS_API_KEY") else Sys.setenv(CDS_API_KEY = old_key), add = TRUE)
   Sys.setenv(CDS_API_KEY = "env-key-123")
-  seen <- new.env()
+  withr::local_envvar(ecmwfr_PAT = NA)
   local_mocked_bindings(
-    wf_set_key = function(key, ...) {
-      seen$key <- key
-      TRUE
-    },
     wf_get_key = function(...) stop("keyring must not be consulted"),
     read_cdsapirc = function(...) stop("file must not be read")
   )
@@ -329,46 +325,36 @@ test_that("get_cds_credentials prefers the CDS_API_KEY environment variable", {
   expect_true(any(grepl("CDS_API_KEY", msgs)))
   expect_true(any(grepl("CDS credentials are configured", msgs)))
   expect_true(ok)
-  expect_equal(seen$key, "env-key-123")
+  expect_equal(Sys.getenv("ecmwfr_PAT"), "env-key-123")
   expect_silent(get_cds_credentials(silent = TRUE))
 })
 
-test_that("get_cds_credentials falls back to the keyring", {
-  old_key <- Sys.getenv("CDS_API_KEY", NA)
-  on.exit(if (is.na(old_key)) Sys.unsetenv("CDS_API_KEY") else Sys.setenv(CDS_API_KEY = old_key), add = TRUE)
-  Sys.unsetenv("CDS_API_KEY")
-  local_mocked_bindings(
-    wf_set_key = function(...) stop("should not set"),
-    wf_get_key = function(...) "stored-key",
-    read_cdsapirc = function(...) stop("file must not be read")
-  )
+test_that("get_cds_credentials tries the session key, ~/.cdsapirc, then the keyring", {
+  withr::local_envvar(CDS_API_KEY = NA, ecmwfr_PAT = "session-key")
+  file_key <- list(key = "file-key")
+  local_mocked_bindings(read_cdsapirc = function(...) file_key)
   expect_message(ok <- get_cds_credentials(), "The package found the CDS credentials")
   expect_true(ok)
-})
+  expect_equal(Sys.getenv("ecmwfr_PAT"), "session-key")
 
-test_that("get_cds_credentials falls back to .cdsapirc", {
-  old_key <- Sys.getenv("CDS_API_KEY", NA)
-  on.exit(if (is.na(old_key)) Sys.unsetenv("CDS_API_KEY") else Sys.setenv(CDS_API_KEY = old_key), add = TRUE)
-  Sys.unsetenv("CDS_API_KEY")
-  seen <- new.env()
-  local_mocked_bindings(
-    wf_set_key = function(key, ...) {
-      seen$key <- key
-      TRUE
-    },
-    wf_get_key = function(...) stop("no key"),
-    read_cdsapirc = function(...) list(url = "https://x.invalid", key = "file-key")
-  )
-  expect_true(suppressMessages(get_cds_credentials()))
-  expect_equal(seen$key, "file-key")
+  Sys.unsetenv("ecmwfr_PAT")
+  local_mocked_bindings(wf_get_key = function(...) stop("keyring must not be consulted"))
+  expect_true(get_cds_credentials(silent = TRUE))
+  expect_equal(Sys.getenv("ecmwfr_PAT"), "file-key")
+
+  Sys.unsetenv("ecmwfr_PAT")
+  file_key <- NULL
+  local_mocked_bindings(wf_get_key = function(...) "stored-key")
+  expect_true(get_cds_credentials(silent = TRUE))
+  expect_equal(Sys.getenv("ecmwfr_PAT"), "")
 })
 
 test_that("get_cds_credentials returns FALSE when nothing is configured", {
+  withr::local_envvar(ecmwfr_PAT = NA)
   old_key <- Sys.getenv("CDS_API_KEY", NA)
   on.exit(if (is.na(old_key)) Sys.unsetenv("CDS_API_KEY") else Sys.setenv(CDS_API_KEY = old_key), add = TRUE)
   Sys.unsetenv("CDS_API_KEY")
   local_mocked_bindings(
-    wf_set_key = function(...) stop("should not set"),
     wf_get_key = function(...) stop("no key"),
     read_cdsapirc = function(...) NULL
   )
@@ -380,16 +366,4 @@ test_that("get_cds_credentials returns FALSE when nothing is configured", {
   expect_true(any(grepl("setup_cds_credentials", msgs)))
   expect_silent(ok2 <- get_cds_credentials(silent = TRUE))
   expect_false(ok2)
-})
-
-test_that("get_cds_credentials survives a failing wf_set_key", {
-  old_key <- Sys.getenv("CDS_API_KEY", NA)
-  on.exit(if (is.na(old_key)) Sys.unsetenv("CDS_API_KEY") else Sys.setenv(CDS_API_KEY = old_key), add = TRUE)
-  Sys.setenv(CDS_API_KEY = "bad-key")
-  local_mocked_bindings(
-    wf_set_key = function(...) stop("keyring unavailable"),
-    wf_get_key = function(...) "",
-    read_cdsapirc = function(...) NULL
-  )
-  expect_false(get_cds_credentials(silent = TRUE))
 })

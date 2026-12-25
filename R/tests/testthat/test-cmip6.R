@@ -177,7 +177,7 @@ test_that("cmip6_bbox parses ZIP NetCDF, wraps 0..360 lon, converts units, and c
     .package = "varunayan"
   )
   testthat::local_mocked_bindings(
-    wf_request = function(request, transfer = TRUE, path = tempdir(), ...) {
+    .wf_fetch = function(request, path = tempdir(), ...) {
       calls <<- calls + 1L
       zip_path <- file.path(path, request$target)
       if (request$variable == "precipitation") {
@@ -245,27 +245,23 @@ test_that("cmip6_bbox parses ZIP NetCDF, wraps 0..360 lon, converts units, and c
   expect_equal(cache_stats()$n_cmip6, 2L)
 })
 
-test_that("cmip6 requests go to CDS as one batch, with and without the cache", {
-  withr::local_options(varunayan.cache_dir = withr::local_tempdir(), varunayan.cds_workers = 3L)
+test_that("cmip6 experiments keep their order, with and without the cache", {
+  withr::local_options(varunayan.cache_dir = withr::local_tempdir())
   tmp_out <- withr::local_tempdir()
-  batches <- list()
+  requested <- character()
   local_mocked_bindings(
     .require_cds_credentials = function() invisible(TRUE),
-    wf_request = function(...) stop("not in the batch")
-  )
-  local_mocked_bindings(
-    wf_request_batch = function(request_list, workers, path, ...) {
-      batches[[length(batches) + 1L]] <<- vapply(request_list, function(r) r$experiment, "")
-      for (r in request_list) {
-        make_cmip6_zip(
-          file.path(path, r$target),
-          var_name = "tas", units = "K", lons = c(70, 75), lats = c(15, 20),
-          time_vals = 15, time_units = "days since 2050-01-01", calendar = "standard",
-          vals = array(if (r$experiment == "ssp2_4_5") 290.15 else 300.15, dim = c(2, 2, 1))
-        )
-      }
-    },
-    .package = "ecmwfr"
+    .wf_fetch = function(request, path, ...) {
+      requested <<- c(requested, request$experiment)
+      out <- file.path(path, request$target)
+      make_cmip6_zip(
+        out,
+        var_name = "tas", units = "K", lons = c(70, 75), lats = c(15, 20),
+        time_vals = 15, time_units = "days since 2050-01-01", calendar = "standard",
+        vals = array(if (request$experiment == "ssp2_4_5") 290.15 else 300.15, dim = c(2, 2, 1))
+      )
+      out
+    }
   )
   run <- function(use_cache) {
     suppressMessages(cmip6_bbox(
@@ -280,7 +276,7 @@ test_that("cmip6 requests go to CDS as one batch, with and without the cache", {
   expect_length(list.files(tmp_out), 0)
   expect_equal(run(TRUE), uncached)
   expect_equal(run(TRUE), uncached)
-  expect_equal(batches, rep(list(c("ssp2_4_5", "ssp5_8_5")), 2))
+  expect_equal(requested, rep(c("ssp2_4_5", "ssp5_8_5"), 2))
 })
 
 test_that("cmip6_point selects nearest grid cell and handles pressure levels and fixed vars", {
@@ -293,7 +289,7 @@ test_that("cmip6_point selects nearest grid cell and handles pressure levels and
     .package = "varunayan"
   )
   testthat::local_mocked_bindings(
-    wf_request = function(request, transfer = TRUE, path = tempdir(), ...) {
+    .wf_fetch = function(request, path = tempdir(), ...) {
       zip_path <- file.path(path, request$target)
       if (request$temporal_resolution == "fixed") {
         make_cmip6_zip(
@@ -370,7 +366,7 @@ test_that("cmip6_geojson filters points to GeoJSON polygon", {
     .package = "varunayan"
   )
   testthat::local_mocked_bindings(
-    wf_request = function(request, transfer = TRUE, path = tempdir(), ...) {
+    .wf_fetch = function(request, path = tempdir(), ...) {
       zip_path <- file.path(path, request$target)
       make_cmip6_zip(
         zip_path,

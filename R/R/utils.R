@@ -414,9 +414,10 @@ read_cdsapirc <- function(file_path = "~/.cdsapirc") {
 
 #' Get CDS API credentials from different sources
 #'
-#' Checks the `CDS_API_KEY` environment variable, then the 'ecmwfr' keyring,
-#' then `~/.cdsapirc`. A key found in the environment variable or in
-#' `~/.cdsapirc` is registered with 'ecmwfr' via [ecmwfr::wf_set_key()].
+#' Checks the `CDS_API_KEY` environment variable, then a key set in this session,
+#' then `~/.cdsapirc`, then the 'ecmwfr' keyring. A key found in the environment variable or in
+#' `~/.cdsapirc` is set for this session in the `ecmwfr_PAT` environment
+#' variable, which 'ecmwfr' reads.
 #'
 #' @param silent If TRUE, do not show information messages
 #' @return `TRUE` if credentials are available, `FALSE` otherwise.
@@ -424,22 +425,26 @@ read_cdsapirc <- function(file_path = "~/.cdsapirc") {
 #' @examplesIf interactive()
 #' get_cds_credentials()
 get_cds_credentials <- function(silent = FALSE) {
+  # ecmwfr reads ecmwfr_PAT before the system keyring, which can be locked
   register <- function(key, source) {
     if (!silent) message("Load CDS credentials from ", source, "...")
-    tryCatch(
-      {
-        suppressWarnings(wf_set_key(key = key))
-        if (!silent) message("CDS credentials are configured")
-        TRUE
-      },
-      error = function(e) FALSE
-    )
+    Sys.setenv(ecmwfr_PAT = key)
+    if (!silent) message("CDS credentials are configured")
   }
 
-  # env var first so parallel workers can use different keys
   env_key <- Sys.getenv("CDS_API_KEY", unset = "")
-  if (nzchar(env_key) && register(env_key, "the CDS_API_KEY environment variable")) {
+  if (nzchar(env_key)) {
+    register(env_key, "the CDS_API_KEY environment variable")
     return(TRUE)
+  }
+
+  # a key from setup_cds_credentials() overrides the file
+  if (!nzchar(Sys.getenv("ecmwfr_PAT"))) {
+    creds <- read_cdsapirc()
+    if (!is.null(creds)) {
+      register(creds$key, "~/.cdsapirc")
+      return(TRUE)
+    }
   }
 
   has_creds <- suppressWarnings(tryCatch(
@@ -452,11 +457,6 @@ get_cds_credentials <- function(silent = FALSE) {
 
   if (has_creds) {
     if (!silent) message("The package found the CDS credentials")
-    return(TRUE)
-  }
-
-  creds <- read_cdsapirc()
-  if (!is.null(creds) && "key" %in% names(creds) && register(creds$key, "~/.cdsapirc")) {
     return(TRUE)
   }
 

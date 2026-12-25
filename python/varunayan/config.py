@@ -190,6 +190,11 @@ def _ensure_cdsapi_config() -> None:
         raise CDSSetupError(f"CDS API setup failed: {e}") from e
 
 
+def has_cds_credentials() -> bool:
+    """Whether the environment or ~/.cdsapirc has a CDS key."""
+    return _get_env_credentials() is not None or check_cdsapi_config()
+
+
 def _get_env_credentials() -> Optional[Tuple[str, str]]:
     """Retrieve CDS API credentials from supported environment variables."""
     key_var_names = ("CDS_API_KEY", "CDSAPI_KEY")

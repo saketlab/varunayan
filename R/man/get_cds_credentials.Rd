@@ -13,9 +13,10 @@ get_cds_credentials(silent = FALSE)
 \code{TRUE} if credentials are available, \code{FALSE} otherwise.
 }
 \description{
-Checks the \code{CDS_API_KEY} environment variable, then the 'ecmwfr' keyring,
-then \verb{~/.cdsapirc}. A key found in the environment variable or in
-\verb{~/.cdsapirc} is registered with 'ecmwfr' via \code{\link[ecmwfr:wf_set_key]{ecmwfr::wf_set_key()}}.
+Checks the \code{CDS_API_KEY} environment variable, then a key set in this session,
+then \verb{~/.cdsapirc}, then the 'ecmwfr' keyring. A key found in the environment variable or in
+\verb{~/.cdsapirc} is set for this session in the \code{ecmwfr_PAT} environment
+variable, which 'ecmwfr' reads.
 }
 \examples{
 \dontshow{if (interactive()) withAutoprint(\{ # examplesIf}

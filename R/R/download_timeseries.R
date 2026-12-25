@@ -21,79 +21,26 @@ download_era5_timeseries <- function(variables, start_date, end_date, lat, lon,
                                      output_dir = tempdir(), timeout = 1800,
                                      verbose = FALSE) {
   .require_cds_credentials()
-  key <- wf_get_key()
-
-  creds <- read_cdsapirc()
-  base_url <- if (!is.null(x = creds) && "url" %in% names(x = creds)) {
-    creds$url
-  } else {
-    "https://cds.climate.copernicus.eu/api"
-  }
-  process_url <- paste0(base_url, "/retrieve/v1/processes/reanalysis-era5-single-levels-timeseries")
-
   output_dir <- ensure_output_dir(output_dir)
 
-  request <- list(inputs = list(
+  request <- list(
+    dataset_short_name = "reanalysis-era5-single-levels-timeseries",
     variable = as.list(x = variables),
     location = list(latitude = lat, longitude = lon),
     date = list(sprintf(
       fmt = "%s/%s",
       format(x = as.Date(x = start_date)), format(x = as.Date(x = end_date))
     )),
-    data_format = "csv"
-  ))
+    data_format = "csv",
+    target = basename(tempfile("era5_ts_", fileext = ".zip"))
+  )
 
   if (verbose) {
     message(sprintf(fmt = "The package sends a time-series request for (%s, %s)", lat, lon))
   }
 
-  response <- httr::POST(
-    paste0(process_url, "/execute"),
-    httr::add_headers("PRIVATE-TOKEN" = key, "Content-Type" = "application/json"),
-    body = jsonlite::toJSON(x = request, auto_unbox = TRUE), encode = "raw"
-  )
-  # If CDS rejects a request, it returns an HTML error page. content() parses this
-  # page to an xml_node, not to a list. Report the body. Do not stop on the parse.
-  parsed <- tryCatch(httr::content(response, "parsed"), error = function(e) NULL)
-  job_id <- if (is.list(x = parsed)) parsed$jobID else NULL
-  if (is.null(x = job_id)) {
-    stop(
-      "The CDS time-series request failed (HTTP ", httr::status_code(response), "): ",
-      substr(x = httr::content(response, "text", encoding = "UTF-8"), start = 1, stop = 200)
-    )
-  }
-
-  start_time <- Sys.time()
-  repeat {
-    status <- tryCatch(
-      httr::content(httr::GET(
-        paste0(base_url, "/retrieve/v1/jobs/", job_id),
-        httr::add_headers("PRIVATE-TOKEN" = key)
-      ), "parsed")$status,
-      error = function(e) NA_character_
-    )
-    if (identical(x = status, y = "successful")) break
-    if (isTRUE(status %in% c("failed", "dismissed"))) {
-      stop("The CDS time-series request ", status, " for job ", job_id)
-    }
-    if (as.numeric(x = difftime(Sys.time(), start_time, units = "secs")) > timeout) {
-      stop("The request did not complete in ", timeout, " seconds")
-    }
-    Sys.sleep(5)
-  }
-
-  result <- httr::content(httr::GET(
-    paste0(base_url, "/retrieve/v1/jobs/", job_id, "/results"),
-    httr::add_headers("PRIVATE-TOKEN" = key)
-  ), "parsed")
-  href <- result$asset$value$href
-  if (is.null(x = href)) {
-    stop("CDS did not return a download location for job ", job_id)
-  }
-
-  zip_file <- file.path(output_dir, sprintf(fmt = "era5_ts_%s.zip", job_id))
-  httr::stop_for_status(httr::GET(href, httr::write_disk(zip_file, overwrite = TRUE)))
-  extract_dir <- file.path(output_dir, sprintf(fmt = "era5_ts_%s", job_id))
+  zip_file <- .wf_fetch(request, path = output_dir, timeout = timeout)
+  extract_dir <- tempfile("era5_ts_", tmpdir = output_dir)
   dir.create(path = extract_dir, showWarnings = FALSE, recursive = TRUE)
   utils::unzip(zip_file, exdir = extract_dir)
   csv_file <- list.files(path = extract_dir, pattern = "\\.csv$", full.names = TRUE)[1]

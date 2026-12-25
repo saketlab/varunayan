@@ -29,13 +29,56 @@
   stop(errorCondition(paste0(...), class = "cds_request_failed"))
 }
 
-# wf_request() returns its request object on timeout
-.cds_result_path <- function(result) {
-  if (is.null(result) || is.character(result)) {
-    return(result)
+# ecmwfr polls rejected jobs until its timeout
+.cds_wait <- function(job_url, key, timeout) {
+  auth <- httr::add_headers("PRIVATE-TOKEN" = key)
+  start_time <- Sys.time()
+  repeat {
+    response <- tryCatch(httr::GET(job_url, auth, httr::timeout(60)), error = function(e) NULL)
+    code <- if (is.null(response)) 0L else httr::status_code(response)
+    if (code %in% c(401L, 403L, 404L)) {
+      stop("CDS refused access to the job (HTTP ", code, ")", call. = FALSE)
+    }
+    status <- if (code == 200L) tryCatch(httr::content(response, "parsed")$status, error = function(e) NULL)
+    if (identical(status, "successful")) {
+      return(invisible())
+    }
+    if (isTRUE(status %in% c("rejected", "failed", "dismissed"))) {
+      # signal_if_too_large() matches "Request has failed"
+      outcome <- if (status == "failed") "failed" else paste("been", status)
+      stop(paste(c(paste("Request has", outcome), .cds_job_error(job_url, auth)), collapse = ": "), call. = FALSE)
+    }
+    if (as.numeric(difftime(Sys.time(), start_time, units = "secs")) > timeout) {
+      .stop_cds_request_failed("Timeout: the CDS job did not finish in ", timeout, " seconds")
+    }
+    Sys.sleep(5)
   }
-  stop("Timeout of the CDS request: the job did not finish in time.", call. = FALSE)
 }
+
+.cds_job_error <- function(job_url, auth) {
+  tryCatch(
+    {
+      response <- httr::GET(paste0(job_url, "/results"), auth, httr::timeout(60))
+      body <- httr::content(response, "parsed")
+      if (is.list(body)) {
+        c(body$title, body$traceback %||% body$detail)
+      } else {
+        substr(httr::content(response, "text", encoding = "UTF-8"), 1, 400)
+      }
+    },
+    error = function(e) NULL
+  )
+}
+
+.warn_queue_full <- function(failures) {
+  warning(
+    "CDS queued-request limit reached on attempt ", failures, ". Cancel stale CDS jobs.",
+    call. = FALSE
+  )
+}
+
+# seconds; must match Python's _retry_wait()
+.retry_wait <- function(message) if (.is_queue_full(message)) 60 else 5
 
 .is_size_error <- function(err_msg) {
   grepl("cost limits|too large", err_msg, ignore.case = TRUE)
@@ -81,7 +124,8 @@ signal_if_too_large <- function(err_msg, start_date, end_date) {
 #' @param key Your CDS API key (UUID format). If NULL, the function tries to read
 #'   the key from the `CDS_API_KEY` environment variable or the ~/.cdsapirc file.
 #' @param ... Arguments passed to the main function (used by aliases).
-#' @return Invisibly, `TRUE` once the key has been registered with 'ecmwfr'. Errors if no key can be found.
+#' @return Invisibly, `TRUE` once the key is set for this session and, if the
+#'   system keyring is available, saved in it. Errors if no key can be found.
 #' @export
 #' @examplesIf interactive() && nzchar(Sys.getenv("CDS_API_KEY"))
 #' setup_cds_credentials()
@@ -113,11 +157,17 @@ setup_cds_credentials <- function(key = NULL) {
     }
   }
 
-  suppressWarnings({
-    wf_set_key(key = key)
-  })
+  Sys.setenv(ecmwfr_PAT = key)
+  saved <- tryCatch(
+    {
+      suppressWarnings(wf_set_key(key = key))
+      TRUE
+    },
+    error = function(e) FALSE
+  )
 
   message("The CDS credentials are set.")
+  if (!saved) message("The system keyring is not available, so the key is set for this session only.")
   message("You can now download ERA5 data with the varunayan functions.")
 
   invisible(TRUE)
@@ -177,15 +227,6 @@ setup_cds_credentials <- function(key = NULL) {
   identical(readBin(path, "raw", 2L), charToRaw("PK"))
 }
 
-# a complete download starts with the ZIP, NetCDF3 or HDF5 signature
-.is_download <- function(path) {
-  if (!file.exists(path) || file.size(path) == 0) {
-    return(FALSE)
-  }
-  head <- readBin(path, "raw", 4L)
-  .is_zip(path) || identical(head[1:3], charToRaw("CDF")) || identical(head, as.raw(c(0x89, 0x48, 0x44, 0x46)))
-}
-
 # NULL if it cannot move the file; CDS can send a ZIP under the requested .nc name
 .cache_download <- function(path, key) {
   source <- .cache_source(key)
@@ -207,40 +248,15 @@ setup_cds_credentials <- function(key = NULL) {
   startsWith(normalizePath(paths, winslash = "/", mustWork = FALSE), paste0(root, "/"))
 }
 
-# without the cache, .cds_download() finds the files as <key>.download in output_dir
-.cds_prefetch <- function(requests, output_dir, use_cache = TRUE,
-                          keys = vapply(requests, .era5_request_key, "")) {
-  workers <- getOption("varunayan.cds_workers", 3L)
-  todo <- which(!duplicated(keys) & vapply(keys, function(k) !use_cache || is.null(check_cache(k)), NA))
-  if (length(todo) < 2 || workers < 2) {
-    return(invisible())
-  }
-  .require_cds_credentials()
-  ensure_output_dir(output_dir)
-  targets <- paste0(keys[todo], ".download")
-  batch <- lapply(seq_along(todo), function(j) utils::modifyList(requests[[todo[j]]], list(target = targets[j])))
-  message(sprintf("The package sends %d requests to CDS, %d at a time...", length(todo), workers))
-  tryCatch(
-    ecmwfr::wf_request_batch(batch, workers = workers, path = output_dir),
-    error = function(e) message("The parallel download stopped: ", conditionMessage(e))
-  )
-  if (use_cache) {
-    for (j in seq_along(todo)) {
-      f <- file.path(output_dir, targets[j])
-      if (.is_download(f)) .cache_download(f, keys[todo[j]])
-      unlink(f)
-    }
-  }
-  invisible()
-}
-
 .wf_fetch <- function(request, path, timeout) {
-  fetch <- function() wf_request(request = request, transfer = TRUE, path = path)
-  .cds_result_path(if (requireNamespace("R.utils", quietly = TRUE)) {
-    R.utils::withTimeout(fetch(), timeout = timeout, onTimeout = "error")
-  } else {
-    fetch()
-  })
+  # drop ecmwfr's advice to resume the job later
+  job <- suppressMessages(wf_request(request = request, transfer = FALSE, path = path, retry = 0))
+  on.exit(try(suppressMessages(job$delete()), silent = TRUE), add = TRUE)
+  .cds_wait(job$get_url(), wf_get_key(), timeout)
+  job$download()
+  file <- job$get_file()
+  if (!file.exists(file)) stop("CDS did not return a file", call. = FALSE)
+  file
 }
 
 # a size error is signalled at once, so the caller can split the request
@@ -253,11 +269,6 @@ setup_cds_credentials <- function(key = NULL) {
     if (!is.null(cached_file)) {
       message(sprintf(fmt = "The package uses cached data: %s", basename(path = cached_file)))
       return(.as_nc(cached_file, output_dir, remove = FALSE))
-    }
-  } else {
-    prefetched <- file.path(output_dir, paste0(key, ".download"))
-    if (.is_download(prefetched)) {
-      return(.as_nc(prefetched, output_dir))
     }
   }
   request$target <- basename(path = output_file)
@@ -276,7 +287,8 @@ setup_cds_credentials <- function(key = NULL) {
   }
   message("Note: An ERA5 download can take several minutes. The time changes with the data size and the server load.")
 
-  downloaded_file <- NULL
+  # resubmitting loses the queue position, so one job gets the time of every attempt
+  max_wait <- timeout * (retry_attempts + 1)
   last_error <- NULL
   failures <- 0
   rate_limit_hits <- 0
@@ -285,23 +297,25 @@ setup_cds_credentials <- function(key = NULL) {
   repeat {
     if (failures > 0) {
       message(sprintf(fmt = "Retry attempt %s/%s", failures, retry_attempts))
-      Sys.sleep(5)
+      Sys.sleep(.retry_wait(last_error$message))
     }
 
-    downloaded_file <- tryCatch(.wf_fetch(request, output_dir, timeout), error = function(e) e)
-    # wf_request() can return no path
+    downloaded_file <- tryCatch(.wf_fetch(request, path = output_dir, timeout = max_wait), error = function(e) e)
     if (!inherits(downloaded_file, "error")) break
     last_error <- downloaded_file
-    downloaded_file <- NULL
 
-    if (.is_cds_auth_error(last_error$message)) {
+    if (inherits(last_error, "cds_request_failed")) {
+      stop(last_error)
+    } else if (.is_cds_auth_error(last_error$message)) {
       .stop_cds_auth_failed()
     } else if (.is_size_error(last_error$message)) {
       signal_if_too_large(last_error$message, start_date, end_date)
-    } else if (.is_queue_full(last_error$message) && grepl("daily-statistics", request$dataset_short_name)) {
+    } else if (.is_queue_full(last_error$message)) {
       # the caller downloads hourly data in its place
-      .stop_cds_request_failed(last_error$message)
-    } else if (grepl(pattern = "rate.limit|429", last_error$message, ignore.case = TRUE)) {
+      if (grepl("daily-statistics", request$dataset_short_name)) .stop_cds_request_failed(last_error$message)
+      failures <- failures + 1
+      .warn_queue_full(failures)
+    } else if (grepl(pattern = "rate.limit|\\b429\\b", last_error$message, ignore.case = TRUE)) {
       rate_limit_hits <- rate_limit_hits + 1
       if (rate_limit_hits > max_rate_limit_hits) {
         .stop_cds_request_failed("The number of rate-limit retries is more than ", max_rate_limit_hits, ". Try again later.")
@@ -313,7 +327,7 @@ setup_cds_credentials <- function(key = NULL) {
         rate_limit_hits, max_rate_limit_hits, wait_secs
       ), call. = FALSE)
       Sys.sleep(wait_secs)
-      next # skip the 5s sleep at the top because we waited already
+      next # already waited
     } else if (grepl(pattern = "timeout|time.*out", last_error$message, ignore.case = TRUE)) {
       failures <- failures + 1
       warning(sprintf(fmt = "Timeout on attempt %s. The package tries again...", failures), call. = FALSE)
@@ -338,13 +352,8 @@ setup_cds_credentials <- function(key = NULL) {
     }
   }
 
-  raw_file <- if (length(downloaded_file) && file.exists(downloaded_file)) {
-    downloaded_file
-  } else {
-    find_download(output_file, request$target)
-  }
-  cached_file <- if (use_cache) .cache_download(raw_file, key)
-  final_file <- if (is.null(cached_file)) .as_nc(raw_file, output_dir) else .as_nc(cached_file, output_dir, remove = FALSE)
+  cached_file <- if (use_cache) .cache_download(downloaded_file, key)
+  final_file <- if (is.null(cached_file)) .as_nc(downloaded_file, output_dir) else .as_nc(cached_file, output_dir, remove = FALSE)
   message(sprintf(fmt = "Download completed: %s", paste(basename(final_file), collapse = ", ")))
   final_file
 }
@@ -428,20 +437,6 @@ extract_zip_to_nc <- function(zip_file, output_dir, remove = TRUE) {
   }, "", USE.NAMES = FALSE)
   if (remove) unlink(zip_file)
   out
-}
-
-find_download <- function(output_file, target) {
-  base_dir <- dirname(path = output_file)
-  possible_files <- c(
-    output_file,
-    file.path(base_dir, paste0(file_path_sans_ext(basename(path = output_file)), ".zip")),
-    file.path(base_dir, target)
-  )
-  found <- possible_files[file.exists(possible_files)]
-  if (length(found) == 0) {
-    stop("Cannot find the downloaded file. The package looked for these files: ", paste(possible_files, collapse = ", "))
-  }
-  found[1]
 }
 
 .varunayan_cache <- new.env(parent = emptyenv())

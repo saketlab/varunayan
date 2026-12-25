@@ -25,7 +25,8 @@ era5ify_bbox(
   use_cache = TRUE,
   convert_units = TRUE,
   accumulation = "total",
-  verbose = FALSE
+  verbose = FALSE,
+  source = c("auto", "cds", "aws_s3")
 )
 }
 \arguments{
@@ -70,6 +71,13 @@ radiation) at daily or coarser frequency: \code{"total"} (default, the sum over
 each period) or \code{"daily_mean"} (the mean daily amount, for example mm/day).}
 
 \item{verbose}{If TRUE, print detailed progress messages.}
+
+\item{source}{Data source. \code{"cds"} is the Copernicus Climate Data Store.
+\code{"aws_s3"} is the public \code{nsf-ncar-era5} mirror, which needs no
+credentials and holds single-level analysis variables at 0.25 degrees.
+\code{"auto"} (default) uses the mirror for requests it can serve when there
+are no CDS credentials or the request is short or gridded hourly to
+weekly data. It also uses the mirror if the CDS queue is full.}
 }
 \value{
 data.frame with processed climate data. When \code{convert_units = TRUE}:

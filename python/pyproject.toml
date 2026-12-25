@@ -59,8 +59,10 @@ dev = [
     "pandas-stubs",
     "statsmodels>=0.13",
     "pyarrow>=14.0",
+    "h5py>=3.8",
 ]
 parquet = ["pyarrow>=14.0"]
+s3 = ["h5py>=3.8", "fsspec>=2023.1", "aiohttp>=3.8"]
 docs = [
     # Core Sphinx dependencies
     "sphinx>=4.0",

@@ -16,6 +16,7 @@ import pytest
 import varunayan
 from varunayan import live_sources, live_weather
 from varunayan.core import _to_period_start
+from varunayan.download.aws_s3 import AWS_S3_SINGLE_VARS
 from varunayan.processing import variable_lists
 from varunayan.processing.grid_output import to_long_grid
 from varunayan.search_and_desc import single_levels_variables
@@ -180,6 +181,16 @@ def test_version_matches_r() -> None:
     description = Path(__file__).resolve().parents[2] / "R" / "DESCRIPTION"
     match = re.search(r"^Version:\s*(\S+)", description.read_text(), re.M)
     assert match and varunayan.__version__ == match.group(1)
+
+
+def test_aws_s3_variables_match_r() -> None:
+    source = Path(__file__).resolve().parents[2] / "R" / "R" / "download_aws_s3.R"
+    rows = re.findall(
+        r'"(\w+)"\s*= c\(code = "(\w+)",\s*short = "(\w+)",\s*'
+        r'nc_var = "(\w+)",\s*out = "(\w+)"\)',
+        source.read_text(),
+    )
+    assert {row[0]: row[1:] for row in rows} == AWS_S3_SINGLE_VARS
 
 
 def test_variable_lists_match_r_and_cover_the_catalog() -> None:

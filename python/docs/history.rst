@@ -1,6 +1,17 @@
 Release History
 ===============
 
+Unreleased
+----------
+
+* ``era5ify_bbox``, ``era5ify_geojson`` and ``era5ify_point`` have a ``source``
+  argument. ``"aws_s3"`` reads single-level analysis variables at 0.25 degrees
+  from the public ``nsf-ncar-era5`` bucket, with no CDS account
+  (``pip install varunayan[s3]``). The default, ``"auto"``, picks CDS or S3, and
+  also uses S3 if the CDS queue is full.
+* ERA5 and CMIP6 requests go to the CDS one at a time, because the CDS limits
+  the queued requests per dataset.
+
 v0.5.0 (2026-12-22)
 -------------------
 

@@ -787,7 +787,8 @@ list_cmip6_experiments <- function(...) {
     request$variable, request$model, request$experiment, request$temporal_resolution
   ))
 
-  downloaded_file <- NULL
+  # as in .cds_download()
+  max_wait <- timeout * (retry_attempts + 1L)
   last_error <- NULL
   failures <- 0L
   rate_limit_hits <- 0L
@@ -796,64 +797,56 @@ list_cmip6_experiments <- function(...) {
   repeat {
     if (failures > 0L) {
       message(sprintf("Retry attempt %d/%d", failures, retry_attempts))
-      Sys.sleep(5)
+      Sys.sleep(.retry_wait(last_error$message))
     }
 
-    downloaded_file <- tryCatch(.wf_fetch(request, output_dir, timeout), error = function(e) e)
-
-    if (inherits(downloaded_file, "error")) {
-      last_error <- downloaded_file
-      downloaded_file <- NULL
+    downloaded_file <- tryCatch(.wf_fetch(request, path = output_dir, timeout = max_wait), error = function(e) e)
+    if (!inherits(downloaded_file, "error")) {
+      return(downloaded_file)
     }
+    last_error <- downloaded_file
 
-    if (!is.null(downloaded_file) && file.exists(downloaded_file)) break
-
-    if (!is.null(last_error)) {
-      if (.is_cds_auth_error(last_error$message)) {
-        .stop_cds_auth_failed()
-      } else if (grepl("rate.limit|429", last_error$message, ignore.case = TRUE)) {
-        rate_limit_hits <- rate_limit_hits + 1L
-        if (rate_limit_hits > max_rate_limit_hits) {
-          .stop_cds_request_failed("CDS rate-limit retries exceeded. Try again later.")
-        }
-        wait_secs <- suppressWarnings(as.numeric(sub(".*wait (\\d+) seconds.*", "\\1", last_error$message)))
-        if (is.na(wait_secs)) wait_secs <- 60
-        warning(sprintf("CDS rate limit (%d/%d). Waiting %s seconds...", rate_limit_hits, max_rate_limit_hits, wait_secs), call. = FALSE)
-        Sys.sleep(wait_secs)
-        next
+    queue_full <- .is_queue_full(last_error$message)
+    if (inherits(last_error, "cds_request_failed")) {
+      stop(last_error)
+    } else if (.is_cds_auth_error(last_error$message)) {
+      .stop_cds_auth_failed()
+    } else if (!queue_full && grepl("rate.limit|\\b429\\b", last_error$message, ignore.case = TRUE)) {
+      rate_limit_hits <- rate_limit_hits + 1L
+      if (rate_limit_hits > max_rate_limit_hits) {
+        .stop_cds_request_failed("CDS rate-limit retries exceeded. Try again later.")
       }
+      wait_secs <- suppressWarnings(as.numeric(sub(".*wait (\\d+) seconds.*", "\\1", last_error$message)))
+      if (is.na(wait_secs)) wait_secs <- 60
+      warning(sprintf("CDS rate limit (%d/%d). Waiting %s seconds...", rate_limit_hits, max_rate_limit_hits, wait_secs), call. = FALSE)
+      Sys.sleep(wait_secs)
+      next
     }
 
     failures <- failures + 1L
+    if (queue_full) .warn_queue_full(failures)
     if (failures > retry_attempts) {
-      err_msg <- if (!is.null(last_error)) last_error$message else "unknown error"
       .stop_cds_request_failed(sprintf(
         "CMIP6 download failed for %s (%s / %s) after %d attempt(s): %s",
-        request$variable, request$model, request$experiment, failures, err_msg
+        request$variable, request$model, request$experiment, failures, last_error$message
       ))
     }
   }
-
-  downloaded_file
 }
 
 #' Download and read one CMIP6 request
 #' @noRd
 .download_cmip6_single <- function(request, key, years, months, convert_units,
                                    output_dir, use_cache, timeout, retry_attempts) {
-  # .cds_prefetch() leaves the file here when the cache is off
-  prefetched <- file.path(output_dir, paste0(key, ".download"))
   cached_file <- if (isTRUE(use_cache)) check_cache(key)
   if (!is.null(cached_file)) {
     message(sprintf("Loading CMIP6 %s (%s / %s) from cache.", request$variable, request$model, request$experiment))
     downloaded_file <- cached_file
-  } else if (!isTRUE(use_cache) && .is_download(prefetched)) {
-    on.exit(unlink(prefetched), add = TRUE)
-    downloaded_file <- prefetched
   } else {
     downloaded_file <- .retrieve_cmip6(request, output_dir, timeout, retry_attempts)
     if (isTRUE(use_cache)) downloaded_file <- .cache_download(downloaded_file, key) %||% downloaded_file
   }
+  on.exit(.drop_downloads(downloaded_file), add = TRUE)
 
   extract_dir <- tempfile("cmip6_unzip_", tmpdir = output_dir)
   on.exit(unlink(extract_dir, recursive = TRUE), add = TRUE)
@@ -897,7 +890,6 @@ list_cmip6_experiments <- function(...) {
   keys <- vapply(jobs, function(job) .source_cache_key(c(list(source = "cmip6"), job)), "")
 
   requests <- lapply(jobs, function(job) do.call(.build_cmip6_request, job))
-  .cds_prefetch(requests, output_dir, use_cache, keys = keys)
 
   frames <- Map(
     .download_cmip6_single, requests, keys,

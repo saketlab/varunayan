@@ -23,7 +23,8 @@ era5ify_point(
   convert_units = TRUE,
   accumulation = "total",
   verbose = FALSE,
-  use_timeseries_api = NA
+  use_timeseries_api = NA,
+  source = c("auto", "cds", "aws_s3")
 )
 }
 \arguments{
@@ -69,6 +70,13 @@ faster than a subset of a gridded download; daily and weekly data aggregate
 it. The default is NA: use the endpoint for hourly, daily and weekly
 single-level requests. Set FALSE to always use the gridded download. If the
 endpoint is not available, the function uses the gridded download.}
+
+\item{source}{Data source. \code{"cds"} is the Copernicus Climate Data Store.
+\code{"aws_s3"} is the public \code{nsf-ncar-era5} mirror, which needs no
+credentials and holds single-level analysis variables at 0.25 degrees.
+\code{"auto"} (default) uses the mirror for requests it can serve when there
+are no CDS credentials or the request is short or gridded hourly to
+weekly data. It also uses the mirror if the CDS queue is full.}
 }
 \value{
 data.frame with processed climate data. When \code{convert_units = TRUE}:

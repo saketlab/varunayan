@@ -228,27 +228,43 @@ validate_era5_inputs <- function(dataset_type, variables, start_date, end_date) 
 download_era5_data <- function(dataset_type, variables, start_dt, end_dt, area,
                                resolution, frequency, output_dir, request_id,
                                pressure_levels = NULL, save_raw = FALSE, use_cache = TRUE,
-                               verbose = FALSE) {
-  if (dataset_type != "pressure") pressure_levels <- NULL
-  chunks <- .era5_chunks(
-    start_dt, end_dt, frequency, variables, max(length(pressure_levels), 1L), resolution
+                               verbose = FALSE, source = "cds") {
+  resolved <- .resolve_era5_source(
+    source, variables, dataset_type, resolution, frequency, start_dt, end_dt
   )
+  if (source == "auto") message(sprintf("ERA5 source: %s (%s)", resolved$source, resolved$reason))
+  if (dataset_type != "pressure") pressure_levels <- NULL
+  chunks <- if (resolved$source == "aws_s3") {
+    .aws_s3_chunks(start_dt, end_dt, frequency, variables)
+  } else {
+    .era5_chunks(
+      start_dt, end_dt, frequency, variables, max(length(pressure_levels), 1L), resolution
+    )
+  }
   message(sprintf(fmt = "The package downloads %d chunk(s)", length(chunks)))
+
+  s3_parts <- function(ch) {
+    files <- download_era5_aws_s3(ch$variables, ch$start, ch$end, area, output_dir, use_cache, verbose)
+    list(list(files = files, chunk = ch))
+  }
+  s3_fallback <- function(ch) {
+    if (source == "auto" && is.null(.aws_s3_refusal(ch$variables, dataset_type, resolution, ch$end))) {
+      unlist(lapply(.aws_s3_chunks(ch$start, ch$end, frequency, ch$variables), s3_parts), recursive = FALSE)
+    }
+  }
+  queue_full <- FALSE
 
   # a shifted chunk needs 00:00 of the next day
   last_day <- function(ch) ch$end + ch$shift
-  request_of <- function(ch) {
-    .era5_request(
-      ch$variables, ch$start, last_day(ch), ch$product == "monthly", area, resolution,
-      pressure_levels, ch$statistic
-    )
-  }
-  # CDS takes daily statistics one request at a time
-  batch <- Filter(function(ch) ch$product != "daily", chunks)
-  .cds_prefetch(lapply(batch, request_of), output_dir, use_cache)
 
   download_chunk <- function(ch, chunk_id, depth = 0) {
     if (verbose) message(sprintf(fmt = "\nChunk %s: %s to %s", chunk_id, ch$start, ch$end))
+    if (ch$product == "aws_s3") {
+      return(s3_parts(ch))
+    }
+    if (queue_full && !is.null(parts <- s3_fallback(ch))) {
+      return(parts)
+    }
     args <- list(
       variables = ch$variables, start_date = ch$start, end_date = last_day(ch), area = area,
       resolution = resolution, frequency = if (ch$product == "monthly") "monthly" else "hourly",
@@ -273,7 +289,13 @@ download_era5_data <- function(dataset_type, variables, start_dt, end_dt, area,
         }), recursive = FALSE)
       },
       cds_request_failed = function(e) {
-        if (ch$product != "daily") stop(e)
+        if (ch$product != "daily") {
+          queue_full <<- .is_queue_full(conditionMessage(e))
+          parts <- if (queue_full) s3_fallback(ch)
+          if (is.null(parts)) stop(e)
+          warning("The CDS queue is full; the package reads ERA5 from AWS S3", call. = FALSE)
+          return(parts)
+        }
         message("CDS did not run the daily statistics (", conditionMessage(e), "). The package downloads hourly data.")
         hourly <- utils::modifyList(ch, list(product = "hourly", statistic = NULL))
         hourly$shift <- .needs_shift("hourly", frequency, ch$variables)
@@ -282,8 +304,14 @@ download_era5_data <- function(dataset_type, variables, start_dt, end_dt, area,
     )
   }
 
-  parts <- unlist(lapply(seq_along(chunks), function(i) download_chunk(chunks[[i]], as.character(i))), recursive = FALSE)
+  parts <- unlist(
+    lapply(seq_along(chunks), function(i) download_chunk(chunks[[i]], as.character(i))),
+    recursive = FALSE
+  )
   data <- combine_netcdf_files(lapply(parts, function(p) {
+    if (p$chunk$product == "aws_s3" && frequency != "hourly") {
+      return(as.data.frame(data.table::rbindlist(lapply(p$files, .aws_s3_means, frequency))))
+    }
     rows <- as.data.frame(data.table::rbindlist(lapply(p$files, process_netcdf_to_dataframe)))
     if (p$chunk$product == "monthly") {
       return(rows)
@@ -323,6 +351,12 @@ download_era5_data <- function(dataset_type, variables, start_dt, end_dt, area,
 #'   it. Such rows have a `feature_id` column (the row number of the feature)
 #'   and the feature properties in place of `latitude` and `longitude`. A
 #'   feature smaller than a grid cell gets the nearest cell.
+#' @param source Data source. `"cds"` is the Copernicus Climate Data Store.
+#'   `"aws_s3"` is the public `nsf-ncar-era5` mirror, which needs no
+#'   credentials and holds single-level analysis variables at 0.25 degrees.
+#'   `"auto"` (default) uses the mirror for requests it can serve when there
+#'   are no CDS credentials or the request is short or gridded hourly to
+#'   weekly data. It also uses the mirror if the CDS queue is full.
 #' @param ... Arguments passed to the main function (used by aliases).
 #'
 #' @return data.frame with processed climate data. When `convert_units = TRUE`:
@@ -352,9 +386,11 @@ era5ify_geojson <- function(request_id, variables, start_date, end_date, json_fi
                             frequency = "hourly", resolution = 0.25,
                             save_raw = FALSE, output_dir = tempdir(), use_cache = TRUE,
                             convert_units = TRUE, accumulation = "total",
-                            verbose = FALSE, level = c("union", "feature")) {
+                            verbose = FALSE, level = c("union", "feature"),
+                            source = c("auto", "cds", "aws_s3")) {
   .check_accumulation(accumulation)
   level <- match.arg(level)
+  source <- match.arg(source)
   if (!grepl(pattern = "^https?://", json_file) && !file.exists(json_file)) {
     stop("Cannot find the GeoJSON file: ", json_file)
   }
@@ -374,7 +410,8 @@ era5ify_geojson <- function(request_id, variables, start_date, end_date, json_fi
   result <- download_era5_data(
     validated$dataset_type, variables, validated$start_dt,
     validated$end_dt, area, resolution, frequency,
-    output_dir, request_id, pressure_levels, save_raw, use_cache, verbose
+    output_dir, request_id, pressure_levels, save_raw, use_cache, verbose,
+    source = source
   )
 
   processed_data <- filter_dataframe_by_geojson(result$data, regions)
@@ -425,6 +462,12 @@ era5ify_geojson <- function(request_id, variables, start_date, end_date, json_fi
 #'   radiation) at daily or coarser frequency: `"total"` (default, the sum over
 #'   each period) or `"daily_mean"` (the mean daily amount, for example mm/day).
 #' @param verbose If TRUE, print detailed progress messages.
+#' @param source Data source. `"cds"` is the Copernicus Climate Data Store.
+#'   `"aws_s3"` is the public `nsf-ncar-era5` mirror, which needs no
+#'   credentials and holds single-level analysis variables at 0.25 degrees.
+#'   `"auto"` (default) uses the mirror for requests it can serve when there
+#'   are no CDS credentials or the request is short or gridded hourly to
+#'   weekly data. It also uses the mirror if the CDS queue is full.
 #' @param ... Arguments passed to the main function (used by aliases).
 #'
 #' @return data.frame with processed climate data. When `convert_units = TRUE`:
@@ -454,8 +497,9 @@ era5ify_bbox <- function(request_id, variables, start_date, end_date,
                          frequency = "hourly", resolution = 0.25,
                          save_raw = FALSE, output_dir = tempdir(), use_cache = TRUE,
                          convert_units = TRUE, accumulation = "total",
-                         verbose = FALSE) {
+                         verbose = FALSE, source = c("auto", "cds", "aws_s3")) {
   .check_accumulation(accumulation)
+  source <- match.arg(source)
   if (north <= south) stop("The north boundary must be more than the south boundary")
   if (east <= west) stop("The east boundary must be more than the west boundary")
   if (north > 90 || south < -90 || abs(east) > 180 || abs(west) > 180) {
@@ -474,7 +518,8 @@ era5ify_bbox <- function(request_id, variables, start_date, end_date,
   result <- download_era5_data(
     validated$dataset_type, variables, validated$start_dt,
     validated$end_dt, area, resolution, frequency,
-    output_dir, request_id, pressure_levels, save_raw, use_cache, verbose
+    output_dir, request_id, pressure_levels, save_raw, use_cache, verbose,
+    source = source
   )
 
   # the download area is snapped outward to the grid
@@ -516,6 +561,12 @@ era5ify_bbox <- function(request_id, variables, start_date, end_date,
 #'   it. The default is NA: use the endpoint for hourly, daily and weekly
 #'   single-level requests. Set FALSE to always use the gridded download. If the
 #'   endpoint is not available, the function uses the gridded download.
+#' @param source Data source. `"cds"` is the Copernicus Climate Data Store.
+#'   `"aws_s3"` is the public `nsf-ncar-era5` mirror, which needs no
+#'   credentials and holds single-level analysis variables at 0.25 degrees.
+#'   `"auto"` (default) uses the mirror for requests it can serve when there
+#'   are no CDS credentials or the request is short or gridded hourly to
+#'   weekly data. It also uses the mirror if the CDS queue is full.
 #' @param ... Arguments passed to the main function (used by aliases).
 #'
 #' @return data.frame with processed climate data. When `convert_units = TRUE`:
@@ -545,20 +596,28 @@ era5ify_point <- function(request_id, variables, start_date, end_date, lat, lon,
                           frequency = "hourly", save_raw = FALSE, output_dir = tempdir(),
                           use_cache = TRUE, convert_units = TRUE,
                           accumulation = "total", verbose = FALSE,
-                          use_timeseries_api = NA) {
+                          use_timeseries_api = NA, source = c("auto", "cds", "aws_s3")) {
   .check_accumulation(accumulation)
+  source <- match.arg(source)
   if (lat < -90 || lat > 90) stop("Latitude must be between -90 and 90 degrees")
   if (lon < -180 || lon > 180) stop("Longitude must be between -180 and 180 degrees")
 
   validated <- validate_era5_inputs(dataset_type, variables, start_date, end_date)
 
   # hourly single-level data of one cell; monthly data come from monthly means
-  supported <- identical(x = validated$dataset_type, y = "single") &&
+  supported <- source != "aws_s3" && validated$dataset_type == "single" &&
     frequency %in% c("hourly", "daily", "weekly")
-  if (is.na(x = use_timeseries_api)) use_timeseries_api <- supported
+  if (is.na(x = use_timeseries_api)) {
+    chosen <- .resolve_era5_source(
+      source, variables, validated$dataset_type, 0.25, frequency,
+      validated$start_dt, validated$end_dt,
+      is_point = TRUE
+    )
+    use_timeseries_api <- supported && chosen$source == "cds"
+  }
   if (isTRUE(x = use_timeseries_api)) {
     if (!supported) {
-      stop("use_timeseries_api needs dataset_type = 'single' and an hourly, daily or weekly frequency")
+      stop("use_timeseries_api needs source = 'cds' or 'auto', dataset_type = 'single' and an hourly, daily or weekly frequency")
     }
     message("The package uses the CDS time-series endpoint")
     shift <- .needs_shift("hourly", frequency, variables)
@@ -591,7 +650,8 @@ era5ify_point <- function(request_id, variables, start_date, end_date, lat, lon,
   result <- download_era5_data(
     validated$dataset_type, variables, validated$start_dt, validated$end_dt,
     .point_area(lat, lon), 0.25, frequency, output_dir, request_id, pressure_levels,
-    save_raw, use_cache, verbose
+    save_raw, use_cache, verbose,
+    source = source
   )
   processed_data <- .nearest_cell(result$data, lat, lon)
   processed_data <- era5_grid_output(processed_data, frequency, convert_units, accumulation)

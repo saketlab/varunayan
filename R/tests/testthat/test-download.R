@@ -84,7 +84,7 @@ era5_dl_args <- function(dir, ...) {
   ), list(...))
 }
 
-era5_failing_wf_request <- function(msg, log = new.env()) {
+era5_failing_fetch <- function(msg, log = new.env()) {
   log$n <- 0L
   function(...) {
     log$n <- log$n + 1L
@@ -111,6 +111,7 @@ test_that("signal_if_too_large signals only for size-related errors", {
 })
 
 test_that("setup_cds_credentials uses the explicit key, env var, or cdsapirc", {
+  withr::local_envvar(ecmwfr_PAT = NA)
   keys <- character()
   local_mocked_bindings(wf_set_key = function(key, ...) {
     keys <<- c(keys, key)
@@ -135,13 +136,20 @@ test_that("setup_cds_credentials uses the explicit key, env var, or cdsapirc", {
   expect_length(keys, 3)
 })
 
+test_that("setup_cds_credentials keeps the key for the session if the keyring is locked", {
+  withr::local_envvar(ecmwfr_PAT = NA)
+  local_mocked_bindings(wf_set_key = function(...) stop("Your keyring is locked"))
+  suppressMessages(expect_message(setup_cds_credentials(key = "k1"), "this session only"))
+  expect_equal(Sys.getenv("ecmwfr_PAT"), "k1")
+})
+
 test_that("download_era5_single builds an hourly request and returns the file", {
   d <- era5_tempdir()
   on.exit(unlink(d, recursive = TRUE), add = TRUE)
   log <- new.env()
   local_mocked_bindings(
     get_cds_credentials = function(...) TRUE,
-    wf_request = era5_fake_wf_request(log)
+    .wf_fetch = era5_fake_fetch(log)
   )
 
   res <- suppressMessages(do.call(download_era5_single, era5_dl_args(d, retry_attempts = 0)))
@@ -164,7 +172,7 @@ test_that("download_era5_single uses the monthly-means product for yearly data",
   log <- new.env()
   local_mocked_bindings(
     get_cds_credentials = function(...) TRUE,
-    wf_request = era5_fake_wf_request(log)
+    .wf_fetch = era5_fake_fetch(log)
   )
 
   suppressMessages(do.call(download_era5_single, era5_dl_args(d,
@@ -183,7 +191,7 @@ test_that("download_era5_single uses every hour for daily and monthly-means prod
   log <- new.env()
   local_mocked_bindings(
     get_cds_credentials = function(...) TRUE,
-    wf_request = era5_fake_wf_request(log)
+    .wf_fetch = era5_fake_fetch(log)
   )
 
   suppressMessages(do.call(download_era5_single, era5_dl_args(d, frequency = "daily", retry_attempts = 0)))
@@ -219,7 +227,7 @@ test_that("download_era5_single extracts a zipped download", {
 
   local_mocked_bindings(
     get_cds_credentials = function(...) TRUE,
-    wf_request = function(request, transfer, path, ...) {
+    .wf_fetch = function(request, path, ...) {
       out <- file.path(path, "download.zip")
       file.copy(file.path(src, "payload.zip"), out)
       out
@@ -233,26 +241,12 @@ test_that("download_era5_single extracts a zipped download", {
   expect_equal(nrow(df), 12)
 })
 
-test_that("download_era5_single locates the file when wf_request returns no path", {
-  d <- era5_tempdir()
-  on.exit(unlink(d, recursive = TRUE), add = TRUE)
-  local_mocked_bindings(
-    get_cds_credentials = function(...) TRUE,
-    wf_request = function(request, transfer, path, ...) {
-      era5_make_nc(file.path(path, request$target))
-      file.path(path, "nonexistent.nc")
-    }
-  )
-  res <- suppressMessages(do.call(download_era5_single, era5_dl_args(d, retry_attempts = 0)))
-  expect_equal(res, file.path(d, "out.nc"))
-})
-
 test_that("download_era5_single errors without credentials", {
   d <- era5_tempdir()
   on.exit(unlink(d, recursive = TRUE), add = TRUE)
   local_mocked_bindings(
     get_cds_credentials = function(...) FALSE,
-    wf_request = function(...) stop("must not be called")
+    .wf_fetch = function(...) stop("must not be called")
   )
   expect_error(
     do.call(download_era5_single, era5_dl_args(d)),
@@ -266,7 +260,7 @@ test_that("download_era5_single reports authentication failures immediately", {
   log <- new.env()
   local_mocked_bindings(
     get_cds_credentials = function(...) TRUE,
-    wf_request = era5_failing_wf_request("HTTP 401 Unauthorized", log)
+    .wf_fetch = era5_failing_fetch("HTTP 401 Unauthorized", log)
   )
   expect_error(
     suppressMessages(do.call(download_era5_single, era5_dl_args(d, retry_attempts = 5))),
@@ -280,18 +274,18 @@ test_that("download_era5_single signals too-large and generic failures", {
   on.exit(unlink(d, recursive = TRUE), add = TRUE)
   local_mocked_bindings(
     get_cds_credentials = function(...) TRUE,
-    wf_request = era5_failing_wf_request("the request is too large")
+    .wf_fetch = era5_failing_fetch("the request is too large")
   )
   # a size error is not retried
   log <- new.env()
-  local_mocked_bindings(wf_request = era5_failing_wf_request("the request is too large", log))
+  local_mocked_bindings(.wf_fetch = era5_failing_fetch("the request is too large", log))
   expect_error(
     suppressMessages(do.call(download_era5_single, era5_dl_args(d, retry_attempts = 5))),
     class = "cds_request_too_large"
   )
   expect_equal(log$n, 1L)
 
-  local_mocked_bindings(wf_request = era5_failing_wf_request("connection reset"))
+  local_mocked_bindings(.wf_fetch = era5_failing_fetch("connection reset"))
   expect_warning(
     expect_error(
       suppressMessages(do.call(download_era5_single, era5_dl_args(d, retry_attempts = 0))),
@@ -300,7 +294,7 @@ test_that("download_era5_single signals too-large and generic failures", {
     "Download failed on attempt 1"
   )
 
-  local_mocked_bindings(wf_request = era5_failing_wf_request("Request timed out"))
+  local_mocked_bindings(.wf_fetch = era5_failing_fetch("Request timed out"))
   expect_warning(
     expect_error(
       suppressMessages(do.call(download_era5_single, era5_dl_args(d, retry_attempts = 0))),
@@ -309,7 +303,7 @@ test_that("download_era5_single signals too-large and generic failures", {
     "Timeout on attempt 1"
   )
 
-  local_mocked_bindings(wf_request = era5_failing_wf_request("server busy, queued"))
+  local_mocked_bindings(.wf_fetch = era5_failing_fetch("server busy, queued"))
   expect_warning(
     expect_error(
       suppressMessages(do.call(download_era5_single, era5_dl_args(d, retry_attempts = 0))),
@@ -326,7 +320,7 @@ test_that("download_era5_single saves to and reuses the cache", {
   log <- new.env()
   local_mocked_bindings(
     get_cds_credentials = function(...) TRUE,
-    wf_request = era5_fake_wf_request(log)
+    .wf_fetch = era5_fake_fetch(log)
   )
   args <- era5_dl_args(d, use_cache = TRUE, retry_attempts = 0)
   suppressMessages(do.call(download_era5_single, args))
@@ -351,7 +345,7 @@ test_that("download_era5_pressure builds the request and caches the result", {
   log <- new.env()
   local_mocked_bindings(
     get_cds_credentials = function(...) TRUE,
-    wf_request = era5_fake_wf_request(log, vars = list(t = era5_default_value), plevel = 850)
+    .wf_fetch = era5_fake_fetch(log, vars = list(t = era5_default_value), plevel = 850)
   )
   args <- era5_dl_args(d,
     variables = "temperature", pressure_levels = c("850"),
@@ -392,7 +386,7 @@ test_that("download_era5_pressure maps errors to informative messages", {
 
   # the same retries as single levels
   run <- function(msg) {
-    local_mocked_bindings(wf_request = era5_failing_wf_request(msg), .env = parent.frame())
+    local_mocked_bindings(.wf_fetch = era5_failing_fetch(msg), .env = parent.frame())
     suppressWarnings(suppressMessages(do.call(download_era5_pressure, args)))
   }
   expect_error(run("401 Client Error"), "Authentication failed")
@@ -431,27 +425,6 @@ test_that("extract_zip_to_nc extracts every NetCDF file, each under its own name
   expect_error(suppressMessages(extract_zip_to_nc(z3, out)), "The ZIP archive does not contain NetCDF files")
 })
 
-test_that("find_download finds output, zip or target files", {
-  d <- era5_tempdir()
-  on.exit(unlink(d, recursive = TRUE), add = TRUE)
-  out <- file.path(d, "req.nc")
-
-  expect_error(find_download(out, "target.nc"), "Cannot find the downloaded file")
-
-  era5_make_nc(file.path(d, "target.nc"))
-  expect_same_path(find_download(out, "target.nc"), file.path(d, "target.nc"))
-
-  era5_make_nc(out)
-  expect_equal(find_download(out, "target.nc"), out)
-
-  file.remove(out)
-  src <- era5_tempdir("src")
-  on.exit(unlink(src, recursive = TRUE), add = TRUE)
-  era5_make_nc(file.path(src, "inner.nc"))
-  era5_make_zip(file.path(d, "req.zip"), file.path(src, "inner.nc"))
-  expect_same_path(find_download(out, "zzz.nc"), file.path(d, "req.zip"))
-})
-
 test_that("a ZIP under a .nc name is extracted, and cached as a ZIP", {
   era5_local_cache()
   d <- era5_tempdir()
@@ -462,7 +435,7 @@ test_that("a ZIP under a .nc name is extracted, and cached as a ZIP", {
   era5_make_zip(file.path(src, "payload.zip"), file.path(src, "inner.nc"))
   local_mocked_bindings(
     get_cds_credentials = function(...) TRUE,
-    wf_request = function(request, transfer, path, ...) {
+    .wf_fetch = function(request, path, ...) {
       out <- file.path(path, request$target)
       file.copy(file.path(src, "payload.zip"), out)
       out
@@ -482,7 +455,7 @@ test_that("validate_era5_variables caches lists per dataset type", {
   expect_equal(validate_era5_variables(character(), "single"), logical())
 })
 
-test_that("download_era5_pressure handles zipped and path-less downloads", {
+test_that("download_era5_pressure handles zipped downloads", {
   d <- era5_tempdir()
   on.exit(unlink(d, recursive = TRUE), add = TRUE)
   src <- era5_tempdir("src")
@@ -493,7 +466,7 @@ test_that("download_era5_pressure handles zipped and path-less downloads", {
 
   local_mocked_bindings(
     get_cds_credentials = function(...) TRUE,
-    wf_request = function(request, transfer, path, ...) {
+    .wf_fetch = function(request, path, ...) {
       out <- file.path(path, "dl.zip")
       file.copy(file.path(src, "pl.zip"), out)
       out
@@ -502,22 +475,60 @@ test_that("download_era5_pressure handles zipped and path-less downloads", {
   res <- suppressMessages(do.call(download_era5_pressure, args))
   expect_match(basename(res), "^dl.*\\.nc$")
   expect_equal(nrow(suppressMessages(process_netcdf_to_dataframe(res))), 12)
-
-  local_mocked_bindings(wf_request = function(request, transfer, path, ...) {
-    era5_make_nc(file.path(path, request$target))
-    NULL
-  })
-  res <- suppressMessages(do.call(download_era5_pressure, args))
-  expect_equal(res, file.path(d, "out.nc"))
 })
 
-test_that("without the cache, a chunk uses its parallel download from output_dir", {
+test_that("download_era5_single warns clearly on queued-request limit", {
   d <- era5_tempdir()
   on.exit(unlink(d, recursive = TRUE), add = TRUE)
-  args <- era5_dl_args(d, use_cache = FALSE)
-  request <- .era5_request(args$variables, args$start_date, args$end_date, FALSE, args$area, 0.25)
-  era5_make_nc(file.path(d, paste0(.era5_request_key(request), ".download")))
-  local_mocked_bindings(wf_request = function(...) stop("no download expected"))
-  res <- suppressMessages(do.call(download_era5_single, args))
-  expect_equal(nrow(suppressMessages(process_netcdf_to_dataframe(res))), 12)
+  local_mocked_bindings(
+    get_cds_credentials = function(...) TRUE,
+    .wf_fetch = era5_failing_fetch("Maximum number queued requests for this dataset has been reached")
+  )
+  expect_warning(
+    expect_error(
+      suppressMessages(do.call(download_era5_single, era5_dl_args(d, retry_attempts = 0))),
+      class = "cds_request_failed"
+    ),
+    "queued-request limit"
+  )
+})
+
+test_that("download_era5_single does not resubmit a job that timed out", {
+  d <- era5_tempdir()
+  on.exit(unlink(d, recursive = TRUE), add = TRUE)
+  waits <- numeric()
+  local_mocked_bindings(
+    get_cds_credentials = function(...) TRUE,
+    .wf_fetch = function(request, path, timeout) {
+      waits <<- c(waits, timeout)
+      .stop_cds_request_failed("Timeout: the CDS job did not finish in 1 seconds")
+    }
+  )
+  expect_error(suppressMessages(do.call(download_era5_single, era5_dl_args(d, timeout = 10, retry_attempts = 2))), "Timeout", class = "cds_request_failed")
+  expect_equal(waits, 30)
+})
+
+test_that("download_era5_timeseries requests the point and reads the zipped CSV", {
+  d <- era5_tempdir()
+  on.exit(unlink(d, recursive = TRUE), add = TRUE)
+  src <- era5_tempdir("src")
+  on.exit(unlink(src, recursive = TRUE), add = TRUE)
+  csv <- file.path(src, "ts.csv")
+  writeLines(c("valid_time,t2m,latitude,longitude", "2023-01-01 00:00:00,300,19,72.75"), csv)
+  era5_make_zip(file.path(src, "ts.zip"), csv)
+  request <- NULL
+  local_mocked_bindings(
+    get_cds_credentials = function(...) TRUE,
+    .wf_fetch = function(request, path, ...) {
+      request <<- request
+      out <- file.path(path, request$target)
+      file.copy(file.path(src, "ts.zip"), out)
+      out
+    }
+  )
+  df <- download_era5_timeseries("2m_temperature", "2023-01-01", "2023-01-02", 19.0, 72.8, output_dir = d)
+  expect_equal(df$value, 300)
+  expect_equal(df$longitude, 72.75)
+  expect_equal(request$date, list("2023-01-01/2023-01-02"))
+  expect_length(list.files(d), 0)
 })

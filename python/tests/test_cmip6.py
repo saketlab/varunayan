@@ -326,6 +326,7 @@ def test_requests_run_at_once_and_keep_their_order(tmp_path: Path) -> None:
     with (
         patch("varunayan.cache.get_cache_dir", return_value=tmp_path),
         patch("varunayan.cmip6.cdsapi.Client", FakeClient),
+        patch("varunayan.cmip6.CDS_WORKERS", 3),
     ):
         df = cmip6_bbox(
             "near_surface_air_temperature",

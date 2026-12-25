@@ -89,12 +89,12 @@ era5_local_cache <- function(env = parent.frame()) {
   d
 }
 
-# fake ecmwfr::wf_request; writer builds the fixture, calls are logged in log
-era5_fake_wf_request <- function(log = new.env(), writer = NULL, ...) {
+# fake .wf_fetch(); writer builds the fixture, calls are logged in log
+era5_fake_fetch <- function(log = new.env(), writer = NULL, ...) {
   log$requests <- list()
   force(writer)
   extra <- list(...)
-  function(request, transfer = TRUE, path = tempdir(), ...) {
+  function(request, path = tempdir(), ...) {
     log$requests[[length(log$requests) + 1L]] <- request
     out <- file.path(path, request$target)
     if (is.null(writer)) {
@@ -123,4 +123,19 @@ era5_make_geojson <- function(xmin, xmax, ymin, ymax) {
 # Windows tempdir() mixes separators; compare resolved paths
 expect_same_path <- function(object, expected) {
   expect_equal(normalizePath(object, "/", mustWork = FALSE), normalizePath(expected, "/", mustWork = FALSE))
+}
+
+local_cds_job <- function(status, env = parent.frame()) {
+  local_mocked_bindings(
+    GET = function(url, ...) {
+      if (endsWith(url, "/results")) {
+        list(title = "The job has been rejected", traceback = "queue full")
+      } else {
+        list(status = status)
+      }
+    },
+    status_code = function(x) 200L,
+    content = function(x, ...) x,
+    .package = "httr", .env = env
+  )
 }

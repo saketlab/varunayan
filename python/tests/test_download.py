@@ -33,6 +33,8 @@ def test_download_era5_single_lvl(mock_client: MagicMock):
     dataset, request = mock_client.return_value.retrieve.call_args[0][:2]
     assert dataset == "reanalysis-era5-single-levels"
     assert request["download_format"] == "unarchived"
+    # finished jobs do not stay in the user's CDS queue
+    assert mock_client.call_args.kwargs["delete"] is True
 
 
 @patch("varunayan.download.era5_downloader.cdsapi.Client")

@@ -120,7 +120,8 @@ test_that("download_era5_data returns a single file when one chunk suffices", {
 
   res <- suppressMessages(download_era5_data(
     "single", "2m_temperature", as.Date("2023-01-01"), as.Date("2023-01-10"),
-    c(20, 77, 19.75, 77.5), 0.25, "hourly", d, "req"
+    c(20, 77, 19.75, 77.5), 0.25, "hourly", d, "req",
+    source = "cds"
   ))
   expect_named(res, c("data", "files"))
   expect_equal(nrow(res$data), 6)
@@ -142,7 +143,7 @@ test_that("download_era5_data auto-chunks and combines multiple files", {
   capture.output(res <- suppressMessages(download_era5_data(
     "single", "2m_temperature", as.Date("2023-01-01"), as.Date("2023-01-10"),
     NULL, 0.25, "daily", d, "req",
-    verbose = TRUE
+    verbose = TRUE, source = "cds"
   )))
   expect_length(log$calls, 3)
   starts <- do.call(c, lapply(log$calls, `[[`, "start"))
@@ -182,7 +183,8 @@ test_that("download_era5_data splits chunks that CDS reports as too large", {
 
   res <- suppressMessages(download_era5_data(
     "single", "2m_temperature", as.Date("2023-01-01"), as.Date("2023-03-01"),
-    NULL, 0.25, "hourly", d, "req"
+    NULL, 0.25, "hourly", d, "req",
+    source = "cds"
   ))
   ok <- Filter(function(x) as.numeric(x$end - x$start) < 30, log$calls)
   ranges <- vapply(ok, function(x) paste(x$start, x$end), character(1))
@@ -204,7 +206,8 @@ test_that("download_era5_data gives up when splitting cannot help", {
   expect_error(
     suppressMessages(download_era5_data(
       "single", "2m_temperature", as.Date("2023-01-01"), as.Date("2023-01-20"),
-      NULL, 0.25, "hourly", d, "req"
+      NULL, 0.25, "hourly", d, "req",
+      source = "cds"
     )),
     "The request is still too large after the split to 19 days"
   )
@@ -277,8 +280,9 @@ test_that("download_era5_data routes pressure requests", {
 era5_mock_cds <- function(log = new.env(), ...) {
   local_mocked_bindings(
     get_cds_credentials = function(...) TRUE,
-    wf_request = era5_fake_wf_request(log, ...),
+    .wf_fetch = era5_fake_fetch(log, ...),
     download_era5_timeseries = function(...) stop("network disabled in tests"),
+    .resolve_era5_source = function(...) list(source = "cds", reason = "test mock"),
     .env = parent.frame()
   )
   log
@@ -373,7 +377,7 @@ test_that("era5ify_bbox combines multi-chunk downloads", {
   capture.output(out <- suppressMessages(era5ify_bbox(
     "chunked", "2m_temperature", "2023-01-01", "2023-01-03",
     north = 21, south = 19, east = 78, west = 76,
-    frequency = "daily", output_dir = d, use_cache = FALSE
+    frequency = "daily", output_dir = d, use_cache = FALSE, source = "cds"
   )))
   expect_length(log$calls, 3)
   expect_equal(nrow(out), 3 * 6)
@@ -447,7 +451,7 @@ test_that("era5ify_geojson filters combined multi-chunk data", {
   )
   capture.output(out <- suppressMessages(era5ify_geojson(
     "gj_chunks", "2m_temperature", "2023-01-01", "2023-01-02",
-    json_file = gj, frequency = "daily", output_dir = d, use_cache = FALSE
+    json_file = gj, frequency = "daily", output_dir = d, use_cache = FALSE, source = "cds"
   )))
   expect_length(log$calls, 2)
   expect_equal(nrow(out), 2 * 2) # lon 77 x 2 lats x 2 days
@@ -542,7 +546,7 @@ test_that("era5ify_point single-level handles multi-chunk ranges", {
   out <- suppressMessages(era5ify_point(
     "pt", "2m_temperature", "2010-01-01", "2020-02-15",
     lat = 20, lon = 77.5, frequency = "daily", output_dir = d,
-    use_cache = FALSE, convert_units = FALSE, use_timeseries_api = FALSE
+    use_cache = FALSE, source = "cds", convert_units = FALSE, use_timeseries_api = FALSE
   ))
   expect_length(log$calls, 11)
   expect_true(all(out$latitude == 20 & out$longitude == 77.5))
@@ -652,7 +656,7 @@ test_that("a point request without credentials stops at the time-series endpoint
   expect_error(
     suppressMessages(era5ify_point(
       "r", "2m_temperature", "2023-07-10", "2023-07-10",
-      lat = 20, lon = 77, use_cache = FALSE
+      lat = 20, lon = 77, use_cache = FALSE, source = "cds"
     )),
     class = "cds_auth_error"
   )

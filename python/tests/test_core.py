@@ -12,6 +12,7 @@ import xarray as xr
 
 from varunayan.core import (
     CDSRequestFailed,
+    CDSRequestTooLarge,
     ProcessingParams,
     _chunk_size,
     _era5_chunks,
@@ -167,6 +168,55 @@ def test_download_with_retry_pressure_levels_with_mock(
     assert call_args["pressure_levels"] == pressure_params.pressure_levels
 
     assert result == str(test_file)
+
+
+@patch("time.sleep")
+def test_download_with_retry_waits_longer_when_queue_is_full(
+    mock_sleep: MagicMock, basic_params: ProcessingParams
+):
+    download = MagicMock(
+        side_effect=[Exception("Maximum number queued requests reached"), "file.nc"]
+    )
+    assert download_with_retry(download, basic_params) == "file.nc"
+    mock_sleep.assert_called_once_with(60)
+
+
+@patch("time.sleep")
+@pytest.mark.parametrize(
+    "years, error", [(2, CDSRequestTooLarge), (1, CDSRequestFailed)]
+)
+def test_a_failed_job_is_split_only_if_long(
+    mock_sleep: MagicMock, years: int, error: type
+):
+    params = ProcessingParams(
+        request_id="r",
+        variables=["2m_temperature"],
+        start_date=dt.datetime(2020, 1, 1),
+        end_date=dt.datetime(2019 + years, 12, 31),
+        product="hourly",
+    )
+    message = "400 Client Error: Bad Request\nThe job has failed\nMemoryError"
+    with pytest.raises(error):
+        download_with_retry(MagicMock(side_effect=Exception(message)), params)
+
+
+@patch("time.sleep")
+def test_full_queue_stops_the_remaining_chunks(mock_sleep: MagicMock):
+    params = ProcessingParams(
+        request_id="r",
+        variables=["2m_temperature"],
+        start_date=dt.datetime(2000, 1, 1),
+        end_date=dt.datetime(2020, 12, 31),
+        frequency="hourly",
+        north=30,
+        south=10,
+        east=90,
+        west=70,
+    )
+    download = MagicMock(side_effect=Exception("Maximum number queued requests"))
+    with pytest.raises(ValueError, match="No data"):
+        process_time_chunks(params, lambda p: download_with_retry(download, p))
+    assert download.call_count == 6
 
 
 @patch("time.sleep")  # Mock sleep to avoid waiting
@@ -1245,7 +1295,7 @@ def test_shifted_chunk_requests_the_next_day():
 
 
 def test_months_of_extremes_match_the_hourly_result():
-    from varunayan.core import _process_to_months
+    from varunayan.core import _process_reduced
     from varunayan.processing.grid_output import to_long_grid
 
     times = pd.date_range("2020-01-30", "2020-03-02 23:00", freq="h")
@@ -1269,7 +1319,7 @@ def test_months_of_extremes_match_the_hourly_result():
         frequency="monthly",
     )
     with patch("varunayan.core.process_era5_data", return_value=wide):
-        reduced = _process_to_months(params)
+        reduced = _process_reduced(params)
     assert len(reduced) == 6
     for frequency in ("monthly", "yearly"):
         pd.testing.assert_frame_equal(

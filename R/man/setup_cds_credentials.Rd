@@ -16,7 +16,8 @@ setup_cds_credentials(key = NULL)
 the key from the \code{CDS_API_KEY} environment variable or the ~/.cdsapirc file.}
 }
 \value{
-Invisibly, \code{TRUE} once the key has been registered with 'ecmwfr'. Errors if no key can be found.
+Invisibly, \code{TRUE} once the key is set for this session and, if the
+system keyring is available, saved in it. Errors if no key can be found.
 }
 \description{
 This function configures the Copernicus Climate Data Store (CDS) credentials

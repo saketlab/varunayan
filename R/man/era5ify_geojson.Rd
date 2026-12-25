@@ -24,7 +24,8 @@ era5ify_geojson(
   convert_units = TRUE,
   accumulation = "total",
   verbose = FALSE,
-  level = c("union", "feature")
+  level = c("union", "feature"),
+  source = c("auto", "cds", "aws_s3")
 )
 }
 \arguments{
@@ -70,6 +71,13 @@ feature (for example, each district), with the mean of the cells inside
 it. Such rows have a \code{feature_id} column (the row number of the feature)
 and the feature properties in place of \code{latitude} and \code{longitude}. A
 feature smaller than a grid cell gets the nearest cell.}
+
+\item{source}{Data source. \code{"cds"} is the Copernicus Climate Data Store.
+\code{"aws_s3"} is the public \code{nsf-ncar-era5} mirror, which needs no
+credentials and holds single-level analysis variables at 0.25 degrees.
+\code{"auto"} (default) uses the mirror for requests it can serve when there
+are no CDS credentials or the request is short or gridded hourly to
+weekly data. It also uses the mirror if the CDS queue is full.}
 }
 \value{
 data.frame with processed climate data. When \code{convert_units = TRUE}:

@@ -31,7 +31,7 @@ from ._geo_utils import (
 )
 from .cache import source_cache_dir, source_cache_key
 from .config import CDSAuthError, ensure_cdsapi_config
-from .core import CDS_WORKERS, CDSRequestFailed, _is_auth_error
+from .core import CDS_WORKERS, CDSRequestFailed, _is_auth_error, _retry_wait
 from .processing.grid_output import check_accumulation
 
 logger = logging.getLogger(__name__)
@@ -1168,7 +1168,7 @@ def _download_cmip6_single(
                         experiment,
                         temporal_resolution,
                     )
-                    client = cdsapi.Client(quiet=True)
+                    client = cdsapi.Client(quiet=True, delete=True)
                     client.retrieve(_CMIP6_DATASET, request, target_path)
                     last_error = None
                     break
@@ -1181,7 +1181,7 @@ def _download_cmip6_single(
                             "Check CDS_API_KEY or ~/.cdsapirc."
                         ) from exc
                     if attempt < retry_attempts:
-                        time.sleep(5)
+                        time.sleep(_retry_wait(msg, 5))
             if last_error is not None:
                 Path(target_path).unlink(missing_ok=True)
                 raise CDSRequestFailed(

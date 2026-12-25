@@ -121,7 +121,7 @@ def _retrieve(dataset: str, request: Dict[str, Any], use_cache: bool) -> str:
     ensure_cdsapi_config()
     fd, tmp = tempfile.mkstemp(prefix="varunayan_era5_")
     os.close(fd)
-    client = cdsapi.Client(quiet=sup_log, progress=not sup_log)
+    client = cdsapi.Client(quiet=sup_log, progress=not sup_log, delete=True)
     client.retrieve(dataset, request, tmp)
     path = tmp + (".zip" if zipfile.is_zipfile(tmp) else ".nc")
     os.replace(tmp, path)
@@ -281,7 +281,8 @@ def download_era5_timeseries(
     }
     with tempfile.TemporaryDirectory() as tmp:
         target = os.path.join(tmp, "timeseries.zip")
-        cdsapi.Client(quiet=sup_log).retrieve(TIMESERIES_DATASET, request, target)
+        client = cdsapi.Client(quiet=sup_log, delete=True)
+        client.retrieve(TIMESERIES_DATASET, request, target)
         if zipfile.is_zipfile(target):
             with zipfile.ZipFile(target) as z:
                 name = next(n for n in z.namelist() if n.endswith(".csv"))
